@@ -145,7 +145,7 @@ Fusion tiers (see [Context windows of `auto` and Fusion](#context-windows-of-aut
 | `MAX_BODY_BYTES` | `33554432` | Maximum HTTP request body size |
 | `MAX_SESSIONS` | `8` | Maximum live Copilot sessions |
 | `MAX_CONCURRENT_REQUESTS` | `16` | Maximum concurrent chat requests |
-| `ALLOW_REMOTE_IMAGES` | `0` | Opt in to public HTTPS image URLs; data URLs work regardless |
+| `ALLOW_REMOTE_IMAGES` | disabled | Reserved; remote image fetching is disabled in the hardened build; use data URLs |
 | `AUTO_CONTEXT_WINDOW` | `200000` | Window advertised for `auto` and Fusion tiers (smallest runtime budget seen; see [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)) |
 | `FUSION_LONG_CONTEXT_TIERS` | `standard` | Comma-separated Fusion tier ids that get a `-900k` variant |
 | `FUSION_LONG_CONTEXT_WINDOW` | `900000` | Window advertised for `fusion-900k` (Copilot reported a 922k session limit) |
@@ -332,15 +332,10 @@ Send OpenAI-style content parts in user messages:
 ]}
 ```
 
-`image_url` may be a `data:` URL. Remote URL fetching is disabled by default;
-set `ALLOW_REMOTE_IMAGES=1` only when required. In that opt-in mode the bridge
-allows public HTTPS images only, rejects private/reserved DNS results, validates
-redirects and MIME types, and limits responses to 20 MB / 30 s. DNS rebinding can
-never be made perfectly safe in a general-purpose proxy, so data URLs remain the
-recommended mode. Images are passed to Copilot as attachments, are part of
-session matching (replayed history still continues the same session), and show
-up as `images=N` in the logs. Models that report `capabilities.vision: false`
-return `400`; unreachable or unsupported URLs also return `400`.
+`image_url` may be a `data:` URL. Remote URL fetching is disabled and cannot be enabled at runtime;
+this prevents SSRF and DNS-rebinding attacks. Images are capped at 20 MB and passed to Copilot as
+attachments; they are part of session matching (replayed history still continues the same session)
+and show up as `images=N` in the logs. Models that report `capabilities.vision: false` return `400`.
 
 ## Cost, context and session info
 

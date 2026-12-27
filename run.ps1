@@ -6,7 +6,7 @@ param(
   [string]$ApiKey
 )
 Set-Location $PSScriptRoot
-if (-not (Test-Path node_modules)) { npm ci }
+if (-not (Test-Path node_modules)) { npm ci --ignore-scripts --omit=dev }
 if (-not $ApiKey) {
   $bytes = New-Object byte[] 32
   [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)

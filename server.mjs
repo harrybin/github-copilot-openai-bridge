@@ -1,6 +1,4 @@
 import http from "node:http";
-import dns from "node:dns/promises";
-import net from "node:net";
 import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
@@ -17,7 +15,6 @@ const DEFAULT_MODEL = process.env.DEFAULT_MODEL ?? "auto";
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? 32 * 1024 * 1024);
 const MAX_SESSIONS = Number(process.env.MAX_SESSIONS ?? 8);
 const MAX_CONCURRENT_REQUESTS = Number(process.env.MAX_CONCURRENT_REQUESTS ?? 16);
-const ALLOW_REMOTE_IMAGES = /^(1|true|yes|on)$/i.test(process.env.ALLOW_REMOTE_IMAGES ?? "");
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS ?? 60 * 60 * 1000);
 const TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS ?? 600_000);
 const KNOWN_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -170,67 +167,10 @@ async function buildTurn(msgs) {
 }
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-const PRIVATE_IPV4 = [
-  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
-  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
-  ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
-  ["224.0.0.0", 4], ["240.0.0.0", 4],
-];
-const ipv4ToInt = (address) => address.split(".").reduce((value, octet) => ((value << 8) | Number(octet)) >>> 0, 0);
-function isPrivateAddress(address) {
-  if (net.isIPv4(address)) {
-    const value = ipv4ToInt(address);
-    return PRIVATE_IPV4.some(([network, bits]) => {
-      const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
-      return (value & mask) === (ipv4ToInt(network) & mask);
-    });
-  }
-  if (net.isIPv6(address)) {
-    const lower = address.toLowerCase();
-    return lower === "::" || lower === "::1" || lower.startsWith("fc") || lower.startsWith("fd") ||
-      /^fe[89ab]/.test(lower) || /^::ffff:(0:)?/.test(lower);
-  }
-  return true;
-}
-async function assertPublicHttps(url) {
-  if (url.protocol !== "https:") throw Object.assign(new Error("remote image URLs must use https"), { status: 400 });
-  if (url.username || url.password) throw Object.assign(new Error("remote image URLs may not contain credentials"), { status: 400 });
-  let addresses;
-  try {
-    addresses = await dns.lookup(url.hostname, { all: true, verbatim: true });
-  } catch {
-    throw Object.assign(new Error("could not resolve remote image host"), { status: 400 });
-  }
-  if (!addresses.length || addresses.some(({ address }) => isPrivateAddress(address))) {
-    throw Object.assign(new Error("private and reserved image hosts are blocked"), { status: 400 });
-  }
-}
 function decodedDataBytes(base64, data) {
   if (!base64) return Buffer.byteLength(data);
   const clean = data.replace(/\s/g, "");
   return Math.floor(clean.length * 3 / 4) - (clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0);
-}
-async function fetchPublicImage(initialUrl) {
-  let url = new URL(initialUrl);
-  for (let redirects = 0; redirects <= 5; redirects++) {
-    await assertPublicHttps(url);
-    const r = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(30_000) });
-    if ([301, 302, 303, 307, 308].includes(r.status)) {
-      const location = r.headers.get("location");
-      if (!location) throw Object.assign(new Error("image redirect has no location"), { status: 400 });
-      url = new URL(location, url);
-      continue;
-    }
-    if (!r.ok) throw Object.assign(new Error(`could not fetch image (${r.status})`), { status: 400 });
-    const declared = Number(r.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) throw Object.assign(new Error("image too large"), { status: 400 });
-    const mimeType = (r.headers.get("content-type") ?? "").split(";")[0];
-    if (!mimeType.startsWith("image/")) throw Object.assign(new Error("remote URL did not return an image"), { status: 400 });
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (buf.length > MAX_IMAGE_BYTES) throw Object.assign(new Error("image too large"), { status: 400 });
-    return { mimeType, data: buf.toString("base64") };
-  }
-  throw Object.assign(new Error("too many image redirects"), { status: 400 });
 }
 async function loadImage(url) {
   const m = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(url);
@@ -241,9 +181,7 @@ async function loadImage(url) {
     if (Buffer.byteLength(data, "base64") > MAX_IMAGE_BYTES) throw Object.assign(new Error("image too large"), { status: 400 });
     return { mimeType: m[1], data };
   }
-  if (!/^https?:\/\//i.test(url)) throw Object.assign(new Error("image_url must be a data: or https URL"), { status: 400 });
-  if (!ALLOW_REMOTE_IMAGES) throw Object.assign(new Error("remote image URLs are disabled; use a data URL"), { status: 400 });
-  return fetchPublicImage(url);
+  throw Object.assign(new Error("remote image URLs are disabled; use a data URL"), { status: 400 });
 }
 
 // ---------- sessions ----------
@@ -251,6 +189,7 @@ async function loadImage(url) {
 // session's recorded history continues that session (only new messages are sent), which
 // keeps Copilot-side context and the prompt cache intact.
 const entries = [];
+let creatingSessions = 0;
 const newTotals = () => ({ requests: 0, api_calls: 0, prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, nano_aiu: 0, cost_multiplier: 0 });
 
 // Why entry `e` can't continue this request (null = it can). Used for matching and for logging.
@@ -425,7 +364,13 @@ function toolsFromRequest(entry, tools) {
 }
 
 async function createEntry({ model, backendModel = model, system, opts, effort, fusionTier, contextTier, tools, key = "" }) {
-  if (entries.length >= MAX_SESSIONS) throw Object.assign(new Error("too many active Copilot sessions"), { status: 503 });
+  if (entries.length + creatingSessions >= MAX_SESSIONS) {
+    const removable = entries.filter((entry) => !entry.busy).sort((a, b) => a.lastUsed - b.lastUsed)[0];
+    if (!removable) throw Object.assign(new Error("too many active Copilot sessions"), { status: 503 });
+    dropEntry(removable);
+  }
+  creatingSessions++;
+  try {
   const entry = {
     model, system, opts, effort, fusionTier, contextTier, key,
     history: [], busy: false, createdAt: Date.now(), lastUsed: Date.now(),
@@ -436,6 +381,7 @@ async function createEntry({ model, backendModel = model, system, opts, effort, 
     model: backendModel,
     events: { streaming: true },
     inference: { ...(effort && { reasoningEffort: effort }), ...(contextTier && { contextTier }) },
+    hooks: { enableHostHooks: false, enableRepositoryHooks: false, directories: [] },
     // Fail closed: without an onRequest handler the SDK rejects permission requests that need approval.
     // The bridge only exposes caller-defined tools, whose results are returned to the HTTP client.
     tools: { definitions: toolsFromRequest(entry, tools), availableTools: ["custom:*"] },
@@ -488,6 +434,9 @@ async function createEntry({ model, backendModel = model, system, opts, effort, 
   }
   entries.push(entry);
   return entry;
+  } finally {
+    creatingSessions--;
+  }
 }
 
 // ---------- HTTP helpers ----------
@@ -536,7 +485,10 @@ async function loadCatalog() {
   // Fusion/Auto tiers are only discoverable through a session, so use a throwaway one.
   const [models, session] = await Promise.all([
     client.listModels(),
-    client.createSession({ tools: { definitions: [], availableTools: [] } }),
+    client.createSession({
+      hooks: { enableHostHooks: false, enableRepositoryHooks: false, directories: [] },
+      tools: { definitions: [], availableTools: [] },
+    }),
   ]);
   let auto;
   try {
@@ -937,8 +889,6 @@ const server = http.createServer(async (req, res) => {
   lastRequest = Date.now();
   inFlight++;
   requestMeta.set(res, { started: Date.now(), isChat: false, model: null, sessionKey: "" });
-  let accounted = true;
-  res.on("close", () => { if (accounted) { inFlight--; lastRequest = Date.now(); accounted = false; } });
   try {
     const path = new URL(req.url, "http://x").pathname.replace(/\/+$/, "");
     const meta = requestMeta.get(res);
@@ -977,6 +927,9 @@ const server = http.createServer(async (req, res) => {
     // Mid-stream failure: send an SSE error event (OpenAI SDKs raise it) instead of a bare close.
     else if (res.writable) res.end(`data: ${JSON.stringify({ error })}\n\n`);
     else res.end();
+  } finally {
+    inFlight--;
+    lastRequest = Date.now();
   }
 });
 server.on("error", (e) => {
@@ -985,7 +938,11 @@ server.on("error", (e) => {
   throw e;
 });
 server.listen(PORT, "127.0.0.1", function () {
-  clientReady = client.start();
+  if (process.env.COPILOT_BRIDGE_SECURITY_TEST === "1") {
+    clientReady = Promise.resolve();
+  } else {
+    clientReady = client.start();
+  }
   clientReady.then(() => {
     console.log(`OpenAI-compatible API on http://127.0.0.1:${this.address().port}/v1`);
     log(dim("session lifecycle, tokens, cache hits, cost (AIU) and context usage are logged per request"));

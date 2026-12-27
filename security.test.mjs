@@ -21,7 +21,7 @@ async function waitFor(pattern, timeout = 20_000) {
 
 before(async () => {
   child = spawn(process.execPath, ["server.mjs"], {
-    env: { ...process.env, PORT: "0", BRIDGE_API_KEY: KEY, NO_COLOR: "1", MAX_BODY_BYTES: "128" },
+    env: { ...process.env, PORT: "0", BRIDGE_API_KEY: KEY, NO_COLOR: "1", MAX_BODY_BYTES: "128", COPILOT_BRIDGE_SECURITY_TEST: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   base = await waitFor("OpenAI-compatible API on (http://127\\.0\\.0\\.1:\\d+/v1)");
@@ -36,7 +36,7 @@ test("missing bearer token is rejected", async () => {
 test("valid bearer token reaches the local session endpoint", async () => {
   const response = await fetch(`${base}/sessions`, { headers: { authorization: `Bearer ${KEY}` } });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).bridge_version, "3.0.0");
+  assert.equal((await response.json()).bridge_version, "3.0.1");
 });
 
 test("oversized request body is rejected before inference", async () => {

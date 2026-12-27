@@ -53,7 +53,9 @@ The project follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MIN
 
 ## Conventions and constraints
 
-- The bridge binds `127.0.0.1` only. Keep it that way; it serves an unauthenticated local API by default.
+- The bridge binds `127.0.0.1` only. Keep it that way. `BRIDGE_API_KEY` is mandatory (32+
+  characters); no production launch may expose an unauthenticated listener.
+- Remote `image_url` fetching remains permanently disabled. Use data URLs only.
 - Advertised context windows (`context_length`) must never exceed what Copilot enforces at
   runtime; when the catalog can't say, advertise the lower bound so clients compact in time.
 - Model catalog facts (tiers, budgets, Fusion tiers) come from the live Copilot catalog; don't
