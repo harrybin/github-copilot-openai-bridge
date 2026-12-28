@@ -7,7 +7,7 @@ Using [Hermes Agent](https://github.com/NousResearch/hermes-agent)? Install the
 instead: one command, and it downloads, installs and runs a pinned release of this bridge for you.
 
 A small Node.js server that exposes your GitHub Copilot access through an
-OpenAI-compatible Chat Completions API, built on the
+OpenAI-compatible APIs for chat completions and image generation, built on the
 [Microsoft Copilot SDK for Node.js](https://github.com/microsoft/copilot-sdk) (`@microsoft/copilot-sdk`).
 The SDK installs its platform runtime via npm. The bridge runs it as a child process over
 stdio by default to isolate native runtime crashes. To opt in to in-process hosting, set
@@ -58,6 +58,63 @@ print(client.chat.completions.create(model="auto",
 | GET    | `/v1/models`           | Rich model catalog (see below)                     |
 | GET    | `/v1/models/{id}`      | A single model entry                               |
 | POST   | `/v1/chat/completions` | `model`, `messages`, `stream`, `stream_options.include_usage`, `reasoning_effort`, `fusion_tier`, `context_tier` |
+| POST   | `/v1/images/generations` | Generate one PNG with Copilot’s native image tool |
+
+### Image generation
+
+```bash
+curl --fail-with-body http://127.0.0.1:8787/v1/images/generations \
+  -H "authorization: Bearer $BRIDGE_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"A watercolor fox in a misty pine forest"}'
+```
+
+The response contains `created` (Unix seconds) and one `data` entry with `b64_json`
+(the PNG as base64). The only required field is a non-blank `prompt` of at most
+4,000 UTF-16 code units. Optionally send `n: 1` or `response_format: "b64_json"`.
+The bridge does not accept a model override, URLs, file paths, attachments, size
+options or streaming on this endpoint. The JSON body is capped at 16 KiB (or
+`MAX_BODY_BYTES`, if lower). The PNG file is capped at 20 MiB before base64
+encoding, 8,192 pixels per side, 16,777,216 pixels total and 64 MiB of inflated
+scanlines. The bridge checks chunk checksums and decodes the image data before
+returning it.
+
+This endpoint requires a signed-in Copilot account with native image generation
+available; it consumes Copilot quota and does not retry failures. Each request
+has its own temporary, non-continuing Copilot session. Only one native image tool
+call can be approved in that session. The bridge disables image-file saving and
+returns only image bytes from the tool result, never a provider URL or path.
+Ordinary chat sessions do not gain access to this tool.
+
+Only one image generation may run at a time (`429` when busy). It counts toward
+`MAX_CONCURRENT_REQUESTS` and requires a free `MAX_SESSIONS` slot (`503` when
+full). A client disconnect or turn deadline cancels the bridge’s work and
+requests cancellation upstream; the provider may already have incurred costs.
+That runtime receives only an allowlist of the bridge's environment (paths, locale,
+proxy/certificate settings and Copilot/GitHub sign-in variables), never `BRIDGE_API_KEY`
+or other variables. The only forwarded `XDG_*` variables are `XDG_CONFIG_HOME`,
+`XDG_CACHE_HOME`, and `XDG_DATA_HOME` for config, cache, and data discovery.
+
+Image requests always use a dedicated SDK child runtime, even when chat runs
+in-process. If session cleanup stalls, the bridge stops that runtime without
+restarting chat. Both slots remain reserved until cleanup is confirmed. If it
+cannot be confirmed by the cleanup deadline, new image requests return `503`
+until cleanup completes or the bridge is restarted. During graceful shutdown,
+the bridge stops accepting requests and gives an active image runtime its full
+11-second cleanup window. A second interrupt forces an immediate exit.
+`504` indicates a timeout. `502` means Copilot failed or did not return a valid
+image (including if it declined to generate one). The bridge distinguishes an SDK
+runtime that reports it is signed out from other upstream failures without returning
+raw provider errors in HTTP responses or logging caught image errors. **SDK logging
+limitation:** the pinned SDK (2.0.15) writes spawned runtime stderr directly to the
+bridge process's stderr, which can include raw provider diagnostics. Its public
+spawned-stdio options expose no stderr stream or sink, and its log level does not
+filter this forwarding. Treat bridge stderr as sensitive.
+
+Check credentials in the **bridge process's** launch
+environment: if using `gh` sign-in, `gh` must be on that process's `PATH` and signed
+in as the same user. A successful authenticated `/v1/sessions` request only verifies
+the local bridge bearer, not Copilot sign-in.
 
 ### Model catalog
 
@@ -78,7 +135,12 @@ No extra request fields are needed: `{"model":"fusion-high","messages":[...]}`.
 These entries inherit Auto's context budget and capabilities and include
 `underlying_model: "auto"` and `fusion_tier`. Disabled tiers are not added as
 model entries; additional enabled tiers use `fusion-<tier>` (e.g. `fusion-max`).
-The catalog is cached for 5 minutes.
+The catalog is cached for 5 minutes. Closing a connection removes its catalog wait
+and frees its request slot; it does not cancel the shared SDK refresh. The SDK has
+no per-call cancellation for the catalog RPCs, so at most one refresh is allowed
+until both branches settle. If that refresh never settles, catalog-dependent
+requests on live connections can still wait indefinitely; restart the bridge to
+recover a stuck refresh.
 
 Fusion tiers that accept the 1M context size also get a `-900k` entry
 (`FUSION_LONG_CONTEXT_TIERS`, default `standard`): `fusion-900k` (`context_tier:
@@ -144,7 +206,8 @@ Fusion tiers (see [Context windows of `auto` and Fusion](#context-windows-of-aut
 | `BRIDGE_API_KEY` | required | Bearer token for every request; minimum 32 characters |
 | `MAX_BODY_BYTES` | `33554432` | Maximum HTTP request body size |
 | `MAX_SESSIONS` | `8` | Maximum live Copilot sessions |
-| `MAX_CONCURRENT_REQUESTS` | `16` | Maximum concurrent chat requests |
+| `MAX_CONCURRENT_REQUESTS` | `16` | Maximum concurrent authenticated API operations; a slot is held until the handler ends and the response flushes or closes |
+| `RESPONSE_WRITE_TIMEOUT_MS` | `30000` | Maximum time each backpressured write or final flush may remain pending before closing the connection |
 | `ALLOW_REMOTE_IMAGES` | disabled | Reserved; remote image fetching is disabled in the hardened build; use data URLs |
 | `AUTO_CONTEXT_WINDOW` | `200000` | Window advertised for `auto` and Fusion tiers (smallest runtime budget seen; see [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)) |
 | `FUSION_LONG_CONTEXT_TIERS` | `standard` | Comma-separated Fusion tier ids that get a `-900k` variant |
@@ -396,9 +459,16 @@ The server logs one line per request and one per response (colored on a TTY;
 It shows whether a session was continued or new, tools offered, tokens in/out,
 cache hits, cost, context fill and running session totals.
 
-## Acceptance tests
+## Tests
 
-Live tests run against the real Copilot runtime, acting as a history-resending
+Offline checks (no Copilot credentials or quota required):
+
+```bash
+npm run test:security
+npm run test:images
+```
+
+Live acceptance tests run against the real Copilot runtime, acting as a history-resending
 agent:
 
 ```bash

@@ -18,8 +18,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts --omit=dev
-      - run: node --check server.mjs && node --check acceptance.test.mjs && node --check multi-session.test.mjs && node --check security.test.mjs
+      - run: node --check server.mjs && node --check acceptance.test.mjs && node --check multi-session.test.mjs && node --check security.test.mjs && node --check images.test.mjs
       - run: npm run test:security
+      - run: npm run test:images
       - name: Start and stop bundled Copilot runtime
         shell: bash
         run: >-
