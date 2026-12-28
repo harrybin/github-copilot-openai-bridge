@@ -305,7 +305,10 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
 
   const invalidChat = () => fetch(`${base}/chat/completions`, { method: "POST",
     headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" }, body: "{}" });
-  test("holds outbound capacity while a large image response is still flushing", async () => {
+  // Windows loopback accepts the whole response into kernel buffers, so a paused reader creates
+  // no server-side backpressure to observe there.
+  const needsBackpressure = { skip: process.platform === "win32" && "Windows loopback buffers the whole response" };
+  test("holds outbound capacity while a large image response is still flushing", needsBackpressure, async () => {
     await stopFixture();
     await startFixture(undefined, { turnTimeout: "10000" });
     assert.equal((await post({ prompt: "first auth check" })).status, 502);
@@ -325,7 +328,7 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       req.destroy();
     }
   });
-  test("closes a response that remains backpressured past the write deadline", async (t) => {
+  test("closes a response that remains backpressured past the write deadline", needsBackpressure, async (t) => {
     await stopFixture();
     await startFixture(undefined, { turnTimeout: "10000", writeTimeout: "750" });
     assert.equal((await post({ prompt: "first auth check" })).status, 502);
