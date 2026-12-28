@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { request } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import http from "node:http";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -51,6 +54,40 @@ let child, base, logs = "";
 // Stub only the SDK boundary, not the bridge or HTTP server. The child never starts a real runtime.
 if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   const { CopilotClient } = await import("@microsoft/copilot-sdk");
+  const mode = process.env.BRIDGE_IMAGE_HANG;
+  if (mode === "catalog-no-image-response-close" || mode === "write") {
+    const createServer = http.createServer;
+    class FixtureResponse extends http.ServerResponse {
+      emit(event, ...args) {
+        if (mode === "catalog-no-image-response-close" && event === "close" &&
+            this.req.url === "/v1/images/generations") return false;
+        return super.emit(event, ...args);
+      }
+      end(...args) {
+        if (mode !== "write" || this.req.url !== "/v1/images/generations" || this.statusCode !== 200) {
+          return super.end(...args);
+        }
+        // Hold actual pending socket writes, independently of loopback buffer sizes.
+        const socket = this.socket;
+        const uncork = socket.uncork;
+        const resume = (msg) => {
+          if (msg !== "release write") return;
+          socket.uncork = uncork;
+          while (!socket.destroyed && socket.writableCorked) socket.uncork();
+          process.off("message", resume);
+        };
+        socket.once("close", () => process.off("message", resume));
+        process.on("message", resume);
+        socket.cork();
+        socket.uncork = () => {};
+        const result = super.end(...args);
+        assert.ok(socket.writableLength > 0 && !this.writableFinished);
+        console.log("fixture write waiting");
+        return result;
+      }
+    }
+    http.createServer = (listener) => createServer({ ServerResponse: FixtureResponse }, listener);
+  }
   const modes = new WeakMap();
   let chatClient;
   if (process.platform === "win32") {
@@ -62,8 +99,11 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       if (msg === expected) return;
     }
   }
+  const realStart = CopilotClient.prototype.start;
+  const realForceStop = CopilotClient.prototype.forceStop;
   CopilotClient.prototype.start = async function () {
     if (!chatClient) { chatClient = this; return; }
+    if (process.env.BRIDGE_IMAGE_HANG === "child-env") return realStart.call(this);
     if (process.env.BRIDGE_IMAGE_HANG === "startup") {
       modes.set(this, "startup");
       console.log("fixture startup waiting");
@@ -74,6 +114,7 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   CopilotClient.prototype.stop = async function () {};
   CopilotClient.prototype.forceStop = async function () {
     assert.notEqual(this, chatClient, "image recovery must not stop chat's SDK runtime");
+    if (process.env.BRIDGE_IMAGE_HANG === "child-env") return realForceStop.call(this);
     const mode = modes.get(this);
     if (!mode) return;
     console.log(`fixture stopping ${mode}`);
@@ -88,7 +129,11 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   };
   CopilotClient.prototype.listModels = async function () {
     assert.equal(this, chatClient);
-    if (process.env.BRIDGE_IMAGE_HANG === "catalog") {
+    if (mode === "catalog-reject") {
+      console.log("fixture model list called");
+      throw new Error("fixture model-list failure");
+    }
+    if (mode?.startsWith("catalog")) {
       console.log("fixture catalog waiting");
       await waitForMessage("release catalog");
     }
@@ -99,7 +144,13 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       let listener;
       return {
         sessionId: "fixture-chat-session",
-        rpc: { model: { list: async () => ({}) } },
+        rpc: { model: { list: async () => {
+          if (mode === "catalog-reject") {
+            console.log("fixture auto catalog waiting");
+            await waitForMessage("release auto catalog");
+          }
+          return {};
+        } } },
         on(handler) { listener = handler; },
         async sendAndWait() {
           listener({ type: "assistant.message_delta", data: { deltaContent: "fixture answer" } });
@@ -151,11 +202,6 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
         if (prompt.includes("fixture-noncanonical")) image.data += "\n";
         if (prompt.includes("fixture-path-only")) delete image.data;
         if (prompt.includes("fixture-interlaced")) image.data = interlacedPng;
-        if (prompt.includes("fixture-large-response")) {
-          const metadata = Buffer.alloc(8 * 1024 * 1024, 65);
-          metadata.write("Comment\0");
-          image.data = pngWith([header(), chunk("tEXt", metadata), idat([0, 0, 0])]);
-        }
         const variant = prompt.match(/fixture-png-([a-z-]+)$/)?.[1];
         if (variant) image.data = invalidPng[variant];
         emit("tool.execution_complete", {
@@ -176,12 +222,15 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     };
   };
 } else {
-  async function startFixture(hang, { turnTimeout = "2000", writeTimeout = "30000", concurrency = "1" } = {}) {
+  async function startFixture(hang, { turnTimeout = "2000", writeTimeout = "30000", concurrency = "1", env = {} } = {}) {
     logs = "";
+    // The test that actually spawns a CLI must not carry the operator's auth or proxy settings.
+    const inherited = hang === "child-env" ? Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+      /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|USERPROFILE|HOME|TMPDIR|TEMP|TMP|NODE_OPTIONS|UV_THREADPOOL_SIZE)$/i.test(name))) : process.env;
     child = spawn(process.execPath, ["--import", new URL(import.meta.url).href, "server.mjs"], {
-      env: { ...process.env, BRIDGE_IMAGE_FIXTURE: "1", PORT: "0", BRIDGE_API_KEY: KEY,
+      env: { ...inherited, BRIDGE_IMAGE_FIXTURE: "1", PORT: "0", BRIDGE_API_KEY: KEY,
         NO_COLOR: "1", FIXTURE_UNRELATED_SECRET: "not-a-real-secret", TURN_TIMEOUT_MS: turnTimeout, MAX_SESSIONS: "1", MAX_CONCURRENT_REQUESTS: concurrency,
-        BRIDGE_IMAGE_HANG: hang ?? "", RESPONSE_WRITE_TIMEOUT_MS: writeTimeout },
+        BRIDGE_IMAGE_HANG: hang ?? "", RESPONSE_WRITE_TIMEOUT_MS: writeTimeout, ...env },
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     createInterface({ input: child.stdout }).on("line", (line) => { logs += `${line}\n`; });
@@ -201,14 +250,14 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   after(stopFixture);
 
   const count = (text) => logs.split(text).length - 1;
-  async function until(predicate, timeoutMs = 10_000) {
+  async function until(predicate, timeoutMs = 10_000, description = "fixture condition not met") {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (await predicate()) return;
       if (child.exitCode !== null) break;
       await delay(25);
     }
-    assert.fail(`fixture condition not met (exit: ${child.exitCode})`);
+    assert.fail(`${description} (exit: ${child.exitCode})`);
   }
   const post = (body, { authorization = `Bearer ${KEY}`, signal, raw = false } = {}) =>
     fetch(`${base}/images/generations`, { method: "POST", signal,
@@ -305,46 +354,31 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
 
   const invalidChat = () => fetch(`${base}/chat/completions`, { method: "POST",
     headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" }, body: "{}" });
-  // Windows loopback accepts the whole response into kernel buffers, so a paused reader creates
-  // no server-side backpressure to observe there.
-  const needsBackpressure = { skip: process.platform === "win32" && "Windows loopback buffers the whole response" };
-  test("holds outbound capacity while a large image response is still flushing", needsBackpressure, async () => {
+  test("holds outbound capacity while an image response is still flushing", async () => {
     await stopFixture();
-    await startFixture(undefined, { turnTimeout: "10000" });
+    await startFixture("write", { writeTimeout: "10000" });
     assert.equal((await post({ prompt: "first auth check" })).status, 502);
-    const req = request(`${base}/images/generations`, { method: "POST",
-      headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" } });
-    try {
-      req.end(JSON.stringify({ prompt: "fixture-large-response" }));
-      const [response] = await once(req, "response");
-      response.pause();
-      assert.equal(response.statusCode, 200);
-      assert.equal((await invalidChat()).status, 429);
-      const end = once(response, "end");
-      response.resume();
-      await end;
-      assert.equal((await invalidChat()).status, 400);
-    } finally {
-      req.destroy();
-    }
+    const pending = post({ prompt: "Draw a fox" });
+    // Attach a handler immediately so a failure cannot leave an unhandled rejection.
+    pending.catch(() => {});
+    await until(() => logs.includes("fixture write waiting"));
+    assert.equal((await invalidChat()).status, 429);
+    child.send("release write");
+    const response = await pending;
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).data[0].b64_json, PNG);
+    assert.equal((await invalidChat()).status, 400);
   });
-  test("closes a response that remains backpressured past the write deadline", needsBackpressure, async (t) => {
+  test("closes a response that remains backpressured past the write deadline", async () => {
     await stopFixture();
-    await startFixture(undefined, { turnTimeout: "10000", writeTimeout: "750" });
+    await startFixture("write", { writeTimeout: "750" });
     assert.equal((await post({ prompt: "first auth check" })).status, 502);
-    const req = request(`${base}/images/generations`, { method: "POST",
-      headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" } });
-    t.after(() => req.destroy());
-    req.end(JSON.stringify({ prompt: "fixture-large-response" }));
-    const [response] = await once(req, "response");
-    response.pause();
-    const closed = new Promise((resolve) => response.once("close", resolve));
-    response.on("error", () => {});
-    assert.equal(response.statusCode, 200);
-    await until(async () => (await invalidChat()).status === 400, 3000);
-    response.resume();
-    await closed;
-    assert.equal(response.complete, false);
+    const failed = assert.rejects(post({ prompt: "Draw a fox" }, { signal: AbortSignal.timeout(6000) }),
+      (error) => ["UND_ERR_SOCKET", "ECONNRESET"].includes(error.cause?.code));
+    failed.catch(() => {});
+    await until(() => logs.includes("fixture write waiting"));
+    await failed;
+    assert.equal((await invalidChat()).status, 400);
   });
   for (const phase of ["abort", "disconnect", "create"]) {
     test(`recovers from hung SDK ${phase} without releasing either slot before runtime stop`, async () => {
@@ -381,6 +415,57 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     assert.equal((await reply.json()).data[0].b64_json, PNG);
   });
 
+  test("reports a catalog failure while its other SDK probe is still pending", async (t) => {
+    await stopFixture();
+    await startFixture("catalog-reject", { turnTimeout: "60000" });
+    t.after(() => child?.send("release auto catalog"));
+    const request = () => fetch(`${base}/models`, { headers: { authorization: `Bearer ${KEY}` } });
+    const first = await Promise.race([request(), delay(1000).then(() => null)]);
+    assert.ok(first, "model-list failure waited for the unrelated stalled Auto probe");
+    assert.equal(first.status, 500);
+    await first.text();
+    await until(() => logs.includes("fixture auto catalog waiting"));
+    const second = await Promise.race([request(), delay(1000).then(() => null)]);
+    assert.ok(second, "a later waiter did not receive the recorded refresh failure");
+    assert.equal(second.status, 500);
+    await second.text();
+    assert.equal(count("fixture model list called"), 1, "a second catalog refresh started while the first SDK branch was still pending");
+    child.send("release auto catalog");
+  });
+
+  test("closed catalog waiters release the last slot without starting another refresh", async () => {
+    await stopFixture();
+    await startFixture("catalog", { turnTimeout: "60000" });
+    for (const [route, opts] of [
+      ["models"],
+      ["models/auto"],
+      ["chat/completions", { method: "POST", body: JSON.stringify({
+        model: "auto", messages: [{ role: "user", content: "offline test" }],
+      }) }],
+    ]) {
+      const controller = new AbortController();
+      const rejected = assert.rejects(fetch(`${base}/${route}`, {
+        ...opts, headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+        signal: controller.signal,
+      }), { name: "AbortError" });
+      rejected.catch(() => {});
+      try {
+        await until(() => count("fixture catalog waiting") === 1);
+        await until(async () => (await invalidChat()).status === 429);
+      } finally {
+        controller.abort();
+      }
+      await rejected;
+      await until(async () => (await invalidChat()).status === 400, 3000, "catalog waiter did not release its request slot");
+      assert.equal(count("fixture catalog waiting"), 1);
+    }
+    child.send("release catalog");
+    const response = await fetch(`${base}/models`, { headers: { authorization: `Bearer ${KEY}` } });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).data[0].id, "auto");
+    assert.equal(count("fixture catalog waiting"), 1);
+  });
+
   test("closing a pipelined connection releases a response queued behind a handler", async (t) => {
     await stopFixture();
     await startFixture("catalog", { concurrency: "2" });
@@ -400,7 +485,7 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
 
   test("closing a pipelined connection aborts the image generation queued on it", async (t) => {
     await stopFixture();
-    await startFixture("catalog", { concurrency: "2", turnTimeout: "60000" });
+    await startFixture("catalog-no-image-response-close", { concurrency: "2", turnTimeout: "60000" });
     const url = new URL(base);
     const socket = connect({ host: url.hostname, port: Number(url.port) });
     t.after(() => { socket.destroy(); child?.send("release catalog"); });
@@ -413,7 +498,8 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
     await until(() => logs.includes("fixture waiting"));
     socket.destroy();
-    await until(() => logs.includes("fixture aborted") && logs.includes("fixture disconnected"), 3000);
+    await until(() => logs.includes("fixture aborted") && logs.includes("fixture disconnected"), 3000,
+      "socket close did not abort and disconnect the queued image session");
   });
 
   test("regular JSON chat and SSE continuation still finish normally", async () => {
@@ -433,6 +519,38 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     const sse = await stream.text();
     assert.match(sse, /"content":"fixture answer"/);
     assert.match(sse, /data: \[DONE\]\n\n$/);
+  });
+
+  test("passes only required XDG variables to the spawned SDK child", async (t) => {
+    await stopFixture();
+    const directory = await mkdtemp(join(tmpdir(), "bridge-child-env-test-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const cli = join(directory, "fake-copilot.js");
+    const report = join(directory, "env-check.json");
+    await writeFile(cli, `const fs = require("node:fs");
+      const env = process.env;
+      fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify({
+        config: env.XDG_CONFIG_HOME === "fixture-config",
+        cache: env.XDG_CACHE_HOME === "fixture-cache",
+        data: env.XDG_DATA_HOME === "fixture-data",
+        activationAbsent: env.XDG_ACTIVATION_TOKEN === undefined,
+        unknownAbsent: env.XDG_FIXTURE_UNKNOWN === undefined,
+        bridgeKeyAbsent: env.BRIDGE_API_KEY === undefined,
+        unrelatedAbsent: env.FIXTURE_UNRELATED_SECRET === undefined,
+        testAuthForwarded: env.GH_TOKEN === "synthetic-gh-fixture",
+      }));
+      process.exit(1); // No runtime handshake or provider access.
+    `);
+    await startFixture("child-env", { env: {
+      COPILOT_CLI_PATH: cli, XDG_CONFIG_HOME: "fixture-config", XDG_CACHE_HOME: "fixture-cache",
+      XDG_DATA_HOME: "fixture-data", XDG_ACTIVATION_TOKEN: "synthetic-activation-marker",
+      XDG_FIXTURE_UNKNOWN: "synthetic-unknown-marker", GH_TOKEN: "synthetic-gh-fixture",
+    } });
+    assert.equal((await post({ prompt: "offline child environment check" })).status, 502);
+    assert.deepEqual(JSON.parse(await readFile(report, "utf8")), {
+      config: true, cache: true, data: true, activationAbsent: true, unknownAbsent: true,
+      bridgeKeyAbsent: true, unrelatedAbsent: true, testAuthForwarded: true,
+    });
   });
 
   function signalShutdown(running) {

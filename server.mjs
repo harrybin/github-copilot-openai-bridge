@@ -657,7 +657,7 @@ function imagePayload(result) {
 
 // The image runtime gets only what it needs to start and sign in to Copilot: never the bridge's
 // bearer key or whatever else the launching process happens to carry. Names match case-insensitively.
-const IMAGE_ENV = /^(PATH|PATHEXT|HOME|HOMEDRIVE|HOMEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|WINDIR|COMSPEC|TMPDIR|TEMP|TMP|LANG|LC_[A-Z]+|XDG_[A-Z_]+|DBUS_SESSION_BUS_ADDRESS|NO_COLOR|NO_PROXY|HTTPS?_PROXY|ALL_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR|COPILOT_HOME|COPILOT_CLI_PATH|COPILOT_GH_HOST|COPILOT_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR)$/i;
+const IMAGE_ENV = /^(PATH|PATHEXT|HOME|HOMEDRIVE|HOMEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|WINDIR|COMSPEC|TMPDIR|TEMP|TMP|LANG|LC_[A-Z]+|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_DATA_HOME|DBUS_SESSION_BUS_ADDRESS|NO_COLOR|NO_PROXY|HTTPS?_PROXY|ALL_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR|COPILOT_HOME|COPILOT_CLI_PATH|COPILOT_GH_HOST|COPILOT_GITHUB_TOKEN|GH_TOKEN|GITHUB_TOKEN|GH_HOST|GH_CONFIG_DIR)$/i;
 const imageRuntimeEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => IMAGE_ENV.test(name)));
 
 async function runImageSession(job, prompt, cancelled) {
@@ -806,28 +806,70 @@ async function generateImage(req, res) {
 }
 
 // ---------- model catalog ----------
+const CATALOG_CLIENT_CLOSED = Symbol("catalog client closed");
 let catalogCache, catalogPending;
-async function catalog() {
+async function catalog(res) {
+  const meta = requestMeta.get(res);
+  if (meta.closed) throw CATALOG_CLIENT_CLOSED;
   if (catalogCache && Date.now() - catalogCache.at < 5 * 60_000) return catalogCache.value;
-  // Concurrent requests (several agent sessions) share one refresh instead of each opening a probe session.
-  catalogPending ??= loadCatalog().finally(() => { catalogPending = undefined; });
-  return catalogPending;
+  if (!catalogPending) {
+    const pending = catalogPending = { waiters: new Set(), failed: false, error: undefined };
+    const failWaiters = (error) => {
+      if (pending.failed) return;
+      pending.failed = true;
+      pending.error = error;
+      for (const waiter of pending.waiters) waiter(false, error);
+    };
+    const complete = (ok, result) => {
+      if (catalogPending === pending) catalogPending = undefined;
+      if (ok) {
+        if (!pending.failed) for (const waiter of pending.waiters) waiter(true, result);
+      } else {
+        failWaiters(result);
+      }
+    };
+    loadCatalog(failWaiters).then((result) => complete(true, result), (error) => complete(false, error));
+  }
+  // The SDK exposes no cancellation for these RPCs. Retain at most one refresh, but
+  // remove closed waiters entirely (Promise.race would leave reactions on a stalled refresh).
+  const pending = catalogPending;
+  if (pending.failed) throw pending.error;
+  return new Promise((resolve, reject) => {
+    const finish = (ok, result) => {
+      pending.waiters.delete(finish);
+      delete meta.cancelCatalog;
+      (ok ? resolve : reject)(result);
+    };
+    meta.cancelCatalog = () => finish(false, CATALOG_CLIENT_CLOSED);
+    pending.waiters.add(finish);
+  });
 }
-async function loadCatalog() {
+
+async function probeAuto() {
   // Fusion/Auto tiers are only discoverable through a session, so use a throwaway one.
-  const [models, session] = await Promise.all([
-    client.listModels(),
-    client.createSession({
-      hooks: { enableHostHooks: false, enableRepositoryHooks: false, directories: [] },
-      tools: { definitions: [], availableTools: [] },
-    }),
-  ]);
-  let auto;
+  const session = await client.createSession({
+    hooks: { enableHostHooks: false, enableRepositoryHooks: false, directories: [] },
+    tools: { definitions: [], availableTools: [] },
+  });
   try {
-    auto = (await session.rpc.model.list()).auto;
+    return (await session.rpc.model.list()).auto;
   } finally {
     await session.disconnect().catch(() => {});
   }
+}
+
+async function loadCatalog(failWaiters) {
+  // Report the first failure promptly, but retain the refresh until both branches settle.
+  const watch = (operation) => Promise.resolve().then(operation).catch((error) => {
+    failWaiters(error);
+    throw error;
+  });
+  const [modelList, autoProbe] = await Promise.allSettled([
+    watch(() => client.listModels()), watch(() => probeAuto()),
+  ]);
+  if (modelList.status === "rejected") throw modelList.reason;
+  if (autoProbe.status === "rejected") throw autoProbe.reason;
+  const models = modelList.value, auto = autoProbe.value;
   const fusionTiers = (auto?.tiers ?? [])
     .filter((t) => t.fusionTier)
     .map((t) => ({
@@ -937,7 +979,7 @@ function contextTiers(m) {
 }
 
 async function models(res, id) {
-  const { data } = await catalog();
+  const { data } = await catalog(res);
   if (id) {
     const m = data.find((x) => x.id === id);
     return m ? json(res, 200, m) : err(res, 404, `Model '${id}' not found`);
@@ -976,7 +1018,7 @@ async function chat(req, res) {
   let contextTier = body.context_tier ?? undefined;
   let backendModel = model;
   const explicit = effort !== undefined || fusionTier !== undefined || contextTier !== undefined || model === "fusion" || model.startsWith("fusion-") || /-\d+[km]$/.test(model);
-  const { data, fusionTiers } = await catalog();
+  const { data, fusionTiers } = await catalog(res);
   const info = data.find((m) => m.id === model) ?? legacyModel(data, model);
   if (!info && explicit) return err(res, 404, `Model '${model}' not found`);
   if (info) {
@@ -1032,7 +1074,7 @@ async function chat(req, res) {
   let turn;
   try {
     if (imageCount && model !== "auto") {
-      const info = (await catalog()).data.find((m) => m.id === model);
+      const info = (await catalog(res)).data.find((m) => m.id === model);
       if (info?.capabilities.vision === false) throw Object.assign(new Error(`Model '${model}' does not support image input`), { status: 400 });
     }
     // Resolve images before creating a session so bad URLs fail fast with a 400.
@@ -1234,6 +1276,11 @@ const server = http.createServer(async (req, res) => {
     res.off("close", onResponseDone);
     socketResponses.delete(onResponseDone);
     writeDeadlines.get(res)?.();
+    if (!res.writableFinished) {
+      const meta = requestMeta.get(res);
+      meta.closed = true;
+      meta.cancelCatalog?.();
+    }
     // A response still queued behind another on its connection never emits "close" itself.
     if (activeImage?.res === res && !res.writableFinished) activeImage.controller.abort("client_closed");
     responseDone = true;
@@ -1269,6 +1316,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && path === "/v1/chat/completions") return await chat(req, res);
     err(res, 404, `Unknown route ${req.method} ${path}`);
   } catch (e) {
+    if (e === CATALOG_CLIENT_CLOSED) return;
     log(red("✗"), `error: ${e?.message ?? e}`);
     let message = String(e?.message ?? e), status = e?.status, code;
     // Copilot's "prompt budget" wording isn't recognised by agents' overflow detection; rephrase it the

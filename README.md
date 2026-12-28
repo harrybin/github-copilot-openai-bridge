@@ -92,7 +92,8 @@ full). A client disconnect or turn deadline cancels the bridge’s work and
 requests cancellation upstream; the provider may already have incurred costs.
 That runtime receives only an allowlist of the bridge's environment (paths, locale,
 proxy/certificate settings and Copilot/GitHub sign-in variables), never `BRIDGE_API_KEY`
-or other variables.
+or other variables. The only forwarded `XDG_*` variables are `XDG_CONFIG_HOME`,
+`XDG_CACHE_HOME`, and `XDG_DATA_HOME` for config, cache, and data discovery.
 
 Image requests always use a dedicated SDK child runtime, even when chat runs
 in-process. If session cleanup stalls, the bridge stops that runtime without
@@ -104,7 +105,13 @@ the bridge stops accepting requests and gives an active image runtime its full
 `504` indicates a timeout. `502` means Copilot failed or did not return a valid
 image (including if it declined to generate one). The bridge distinguishes an SDK
 runtime that reports it is signed out from other upstream failures without returning
-or logging raw provider errors. Check credentials in the **bridge process's** launch
+raw provider errors in HTTP responses or logging caught image errors. **SDK logging
+limitation:** the pinned SDK (2.0.15) writes spawned runtime stderr directly to the
+bridge process's stderr, which can include raw provider diagnostics. Its public
+spawned-stdio options expose no stderr stream or sink, and its log level does not
+filter this forwarding. Treat bridge stderr as sensitive.
+
+Check credentials in the **bridge process's** launch
 environment: if using `gh` sign-in, `gh` must be on that process's `PATH` and signed
 in as the same user. A successful authenticated `/v1/sessions` request only verifies
 the local bridge bearer, not Copilot sign-in.
@@ -128,7 +135,12 @@ No extra request fields are needed: `{"model":"fusion-high","messages":[...]}`.
 These entries inherit Auto's context budget and capabilities and include
 `underlying_model: "auto"` and `fusion_tier`. Disabled tiers are not added as
 model entries; additional enabled tiers use `fusion-<tier>` (e.g. `fusion-max`).
-The catalog is cached for 5 minutes.
+The catalog is cached for 5 minutes. Closing a connection removes its catalog wait
+and frees its request slot; it does not cancel the shared SDK refresh. The SDK has
+no per-call cancellation for the catalog RPCs, so at most one refresh is allowed
+until both branches settle. If that refresh never settles, catalog-dependent
+requests on live connections can still wait indefinitely; restart the bridge to
+recover a stuck refresh.
 
 Fusion tiers that accept the 1M context size also get a `-900k` entry
 (`FUSION_LONG_CONTEXT_TIERS`, default `standard`): `fusion-900k` (`context_tier:
