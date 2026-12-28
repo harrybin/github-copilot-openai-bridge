@@ -1,13 +1,20 @@
 import http from "node:http";
-import { randomUUID, createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
-import { CopilotClient, RuntimeConnection, approveAll, defineTool } from "@microsoft/copilot-sdk";
+import { CopilotClient, RuntimeConnection, defineTool } from "@microsoft/copilot-sdk";
 
 const VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 const PORT = Number(process.env.PORT ?? 8787);
-const API_KEY = process.env.BRIDGE_API_KEY; // optional bearer token
+const API_KEY = process.env.BRIDGE_API_KEY ?? "";
+if (API_KEY.length < 32) {
+  console.error("BRIDGE_API_KEY must contain at least 32 characters; refusing to start unauthenticated");
+  process.exit(64);
+}
 const DEFAULT_MODEL = process.env.DEFAULT_MODEL ?? "auto";
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? 32 * 1024 * 1024);
+const MAX_SESSIONS = Number(process.env.MAX_SESSIONS ?? 8);
+const MAX_CONCURRENT_REQUESTS = Number(process.env.MAX_CONCURRENT_REQUESTS ?? 16);
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS ?? 60 * 60 * 1000);
 const TURN_TIMEOUT_MS = Number(process.env.TURN_TIMEOUT_MS ?? 600_000);
 const KNOWN_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -62,7 +69,8 @@ function usageLog(event) {
   if (!USAGE_FILE) return;
   try {
     mkdirSync(dirname(USAGE_FILE), { recursive: true });
-    appendFileSync(USAGE_FILE, `${JSON.stringify({ ts: new Date().toISOString(), bridge_version: VERSION, ...event })}\n`, "utf8");
+    appendFileSync(USAGE_FILE, `${JSON.stringify({ ts: new Date().toISOString(), bridge_version: VERSION, ...event })}\n`, { encoding: "utf8", mode: 0o600 });
+    chmodSync(USAGE_FILE, 0o600);
   } catch (e) {
     usageFailure(e);
   }
@@ -159,19 +167,21 @@ async function buildTurn(msgs) {
 }
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+function decodedDataBytes(base64, data) {
+  if (!base64) return Buffer.byteLength(data);
+  const clean = data.replace(/\s/g, "");
+  return Math.floor(clean.length * 3 / 4) - (clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0);
+}
 async function loadImage(url) {
   const m = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(url);
   if (m) {
+    if (!m[1].toLowerCase().startsWith("image/")) throw Object.assign(new Error("data URL must contain an image MIME type"), { status: 400 });
+    if (decodedDataBytes(!!m[2], m[3]) > MAX_IMAGE_BYTES) throw Object.assign(new Error("image too large"), { status: 400 });
     const data = m[2] ? m[3] : Buffer.from(decodeURIComponent(m[3])).toString("base64");
+    if (Buffer.byteLength(data, "base64") > MAX_IMAGE_BYTES) throw Object.assign(new Error("image too large"), { status: 400 });
     return { mimeType: m[1], data };
   }
-  if (!/^https?:\/\//i.test(url)) throw Object.assign(new Error("image_url must be a data: or http(s) URL"), { status: 400 });
-  const r = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  if (!r.ok) throw Object.assign(new Error(`could not fetch image (${r.status}): ${url.slice(0, 100)}`), { status: 400 });
-  const buf = Buffer.from(await r.arrayBuffer());
-  if (buf.length > MAX_IMAGE_BYTES) throw Object.assign(new Error("image too large"), { status: 400 });
-  const mimeType = (r.headers.get("content-type") ?? "").split(";")[0] || "image/png";
-  return { mimeType, data: buf.toString("base64") };
+  throw Object.assign(new Error("remote image URLs are disabled; use a data URL"), { status: 400 });
 }
 
 // ---------- sessions ----------
@@ -179,6 +189,7 @@ async function loadImage(url) {
 // session's recorded history continues that session (only new messages are sent), which
 // keeps Copilot-side context and the prompt cache intact.
 const entries = [];
+let creatingSessions = 0;
 const newTotals = () => ({ requests: 0, api_calls: 0, prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, nano_aiu: 0, cost_multiplier: 0 });
 
 // Why entry `e` can't continue this request (null = it can). Used for matching and for logging.
@@ -353,6 +364,13 @@ function toolsFromRequest(entry, tools) {
 }
 
 async function createEntry({ model, backendModel = model, system, opts, effort, fusionTier, contextTier, tools, key = "" }) {
+  if (entries.length + creatingSessions >= MAX_SESSIONS) {
+    const removable = entries.filter((entry) => !entry.busy).sort((a, b) => a.lastUsed - b.lastUsed)[0];
+    if (!removable) throw Object.assign(new Error("too many active Copilot sessions"), { status: 503 });
+    dropEntry(removable);
+  }
+  creatingSessions++;
+  try {
   const entry = {
     model, system, opts, effort, fusionTier, contextTier, key,
     history: [], busy: false, createdAt: Date.now(), lastUsed: Date.now(),
@@ -363,8 +381,9 @@ async function createEntry({ model, backendModel = model, system, opts, effort, 
     model: backendModel,
     events: { streaming: true },
     inference: { ...(effort && { reasoningEffort: effort }), ...(contextTier && { contextTier }) },
-    permissions: { onRequest: approveAll },
-    // Only the client's own tools are exposed; Copilot's built-in shell/file tools stay off.
+    hooks: { enableHostHooks: false, enableRepositoryHooks: false, directories: [] },
+    // Fail closed: without an onRequest handler the SDK rejects permission requests that need approval.
+    // The bridge only exposes caller-defined tools, whose results are returned to the HTTP client.
     tools: { definitions: toolsFromRequest(entry, tools), availableTools: ["custom:*"] },
     ...(system && { systemMessage: { mode: "replace", content: system } }),
     ...(!SDK_COMPACTION && { state: { infiniteSessions: INFINITE_SESSIONS_OFF } }),
@@ -415,6 +434,9 @@ async function createEntry({ model, backendModel = model, system, opts, effort, 
   }
   entries.push(entry);
   return entry;
+  } finally {
+    creatingSessions--;
+  }
 }
 
 // ---------- HTTP helpers ----------
@@ -434,9 +456,21 @@ const err = (res, status, message, type = "invalid_request_error") => {
   return json(res, status, { error: { message, type } });
 };
 async function readBody(req) {
-  let s = "";
-  for await (const c of req) s += c;
-  return s ? JSON.parse(s) : {};
+  let bytes = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > MAX_BODY_BYTES) throw Object.assign(new Error(`request body exceeds ${MAX_BODY_BYTES} bytes`), { status: 413 });
+    chunks.push(buffer);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  return text ? JSON.parse(text) : {};
+}
+function validBearer(value) {
+  const expected = Buffer.from(`Bearer ${API_KEY}`);
+  const actual = Buffer.from(typeof value === "string" ? value : "");
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
 // ---------- model catalog ----------
@@ -449,7 +483,13 @@ async function catalog() {
 }
 async function loadCatalog() {
   // Fusion/Auto tiers are only discoverable through a session, so use a throwaway one.
-  const [models, session] = await Promise.all([client.listModels(), client.createSession({ permissions: { onRequest: approveAll } })]);
+  const [models, session] = await Promise.all([
+    client.listModels(),
+    client.createSession({
+      hooks: { enableHostHooks: false, enableRepositoryHooks: false, directories: [] },
+      tools: { definitions: [], availableTools: [] },
+    }),
+  ]);
   let auto;
   try {
     auto = (await session.rpc.model.list()).auto;
@@ -849,12 +889,12 @@ const server = http.createServer(async (req, res) => {
   lastRequest = Date.now();
   inFlight++;
   requestMeta.set(res, { started: Date.now(), isChat: false, model: null, sessionKey: "" });
-  res.on("close", () => { inFlight--; lastRequest = Date.now(); });
   try {
     const path = new URL(req.url, "http://x").pathname.replace(/\/+$/, "");
     const meta = requestMeta.get(res);
     if (meta) meta.isChat = req.method === "POST" && path === "/v1/chat/completions";
-    if (API_KEY && req.headers.authorization !== `Bearer ${API_KEY}`) return err(res, 401, "Invalid API key");
+    if (!validBearer(req.headers.authorization)) return err(res, 401, "Invalid API key");
+    if (meta?.isChat && inFlight > MAX_CONCURRENT_REQUESTS) return err(res, 429, "Too many concurrent requests");
     await clientReady;
     if (req.method === "GET" && path === "/v1/models") return await models(res);
     if (req.method === "GET" && path.startsWith("/v1/models/")) return await models(res, decodeURIComponent(path.slice(11)));
@@ -887,6 +927,9 @@ const server = http.createServer(async (req, res) => {
     // Mid-stream failure: send an SSE error event (OpenAI SDKs raise it) instead of a bare close.
     else if (res.writable) res.end(`data: ${JSON.stringify({ error })}\n\n`);
     else res.end();
+  } finally {
+    inFlight--;
+    lastRequest = Date.now();
   }
 });
 server.on("error", (e) => {
@@ -895,7 +938,11 @@ server.on("error", (e) => {
   throw e;
 });
 server.listen(PORT, "127.0.0.1", function () {
-  clientReady = client.start();
+  if (process.env.COPILOT_BRIDGE_SECURITY_TEST === "1") {
+    clientReady = Promise.resolve();
+  } else {
+    clientReady = client.start();
+  }
   clientReady.then(() => {
     console.log(`OpenAI-compatible API on http://127.0.0.1:${this.address().port}/v1`);
     log(dim("session lifecycle, tokens, cache hits, cost (AIU) and context usage are logged per request"));

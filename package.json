@@ -1,12 +1,13 @@
 {
   "name": "github-copilot-openai-bridge",
-  "version": "2.0.0",
+  "version": "3.0.1",
   "private": true,
   "description": "OpenAI-compatible API on top of GitHub Copilot (copilot-sdk) with session continuation, prompt caching, tools, vision, reasoning and cost reporting",
   "type": "module",
   "main": "server.mjs",
   "scripts": {
     "test": "node --test --test-timeout=300000 acceptance.test.mjs && node multi-session.test.mjs",
+    "test:security": "node --test --test-timeout=30000 security.test.mjs",
     "start": "node server.mjs"
   },
   "engines": {

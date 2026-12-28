@@ -26,26 +26,27 @@ context and the provider's **prompt cache** are preserved between turns.
 ## Quick start
 
 ```powershell
-git clone https://github.com/paq85/github-copilot-openai-bridge.git
+git clone https://github.com/harrybin/github-copilot-openai-bridge.git
 cd github-copilot-openai-bridge
-.\run.ps1                              # installs deps if needed, serves http://127.0.0.1:8787/v1
-.\run.ps1 -Port 9000 -Model auto -ApiKey secret
+.\run.ps1                              # generates and prints a secure key
+.\run.ps1 -Port 9000 -Model auto -ApiKey 0123456789abcdef0123456789abcdef
 ```
 
-Or double-click / run `run.cmd`. Manually: `npm install && npm start`.
+Or double-click / run `run.cmd`. Manually: `npm ci && BRIDGE_API_KEY=<32+ chars> npm start`.
 
-Point any OpenAI client at it; the API key can be any string unless
-`BRIDGE_API_KEY` is set:
+The API key is mandatory (at least 32 characters). The key printed by `run.ps1`
+must be supplied by every client:
 
 ```bash
 curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "authorization: Bearer <printed-key>" \
   -H "content-type: application/json" \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="anything")
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<printed-key>")
 print(client.chat.completions.create(model="auto",
       messages=[{"role": "user", "content": "Hi"}]).choices[0].message.content)
 ```
@@ -140,7 +141,11 @@ Fusion tiers (see [Context windows of `auto` and Fusion](#context-windows-of-aut
 | ---------------- | ------- | --------------------------------------------- |
 | `PORT`           | `8787`  | Listen port (`0` = random)                    |
 | `DEFAULT_MODEL`  | `auto`  | Model used when a request omits `model`       |
-| `BRIDGE_API_KEY` | unset   | If set, requires `Authorization: Bearer <key>` |
+| `BRIDGE_API_KEY` | required | Bearer token for every request; minimum 32 characters |
+| `MAX_BODY_BYTES` | `33554432` | Maximum HTTP request body size |
+| `MAX_SESSIONS` | `8` | Maximum live Copilot sessions |
+| `MAX_CONCURRENT_REQUESTS` | `16` | Maximum concurrent chat requests |
+| `ALLOW_REMOTE_IMAGES` | disabled | Reserved; remote image fetching is disabled in the hardened build; use data URLs |
 | `AUTO_CONTEXT_WINDOW` | `200000` | Window advertised for `auto` and Fusion tiers (smallest runtime budget seen; see [Context windows of `auto` and Fusion](#context-windows-of-auto-and-fusion)) |
 | `FUSION_LONG_CONTEXT_TIERS` | `standard` | Comma-separated Fusion tier ids that get a `-900k` variant |
 | `FUSION_LONG_CONTEXT_WINDOW` | `900000` | Window advertised for `fusion-900k` (Copilot reported a 922k session limit) |
@@ -327,11 +332,10 @@ Send OpenAI-style content parts in user messages:
 ]}
 ```
 
-`image_url` may be a `data:` URL or an `http(s)` URL (fetched by the bridge,
-max 20 MB, 30 s). Images are passed to Copilot as attachments, are part of
-session matching (replayed history still continues the same session), and show
-up as `images=N` in the logs. Models that report `capabilities.vision: false`
-return `400`; unreachable or unsupported URLs also return `400`.
+`image_url` may be a `data:` URL. Remote URL fetching is disabled and cannot be enabled at runtime;
+this prevents SSRF and DNS-rebinding attacks. Images are capped at 20 MB and passed to Copilot as
+attachments; they are part of session matching (replayed history still continues the same session)
+and show up as `images=N` in the logs. Models that report `capabilities.vision: false` return `400`.
 
 ## Cost, context and session info
 

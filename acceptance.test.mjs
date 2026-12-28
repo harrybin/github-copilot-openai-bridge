@@ -8,10 +8,19 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 
 const MODEL = process.env.MODEL ?? "auto";
+const API_KEY = "test-only-copilot-bridge-key-1234567890";
+const rawFetch = globalThis.fetch;
+globalThis.fetch = (url, options = {}) => rawFetch(url, {
+  ...options,
+  headers: { authorization: `Bearer ${API_KEY}`, ...(options.headers ?? {}) },
+});
 let proc, base;
 
 before(async () => {
-  proc = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: "0" }, stdio: ["ignore", "pipe", "inherit"] });
+  proc = spawn(process.execPath, ["server.mjs"], {
+    env: { ...process.env, PORT: "0", BRIDGE_API_KEY: API_KEY },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
   base = await new Promise((resolve, reject) => {
     proc.once("exit", (c) => reject(new Error(`server exited ${c}`)));
     proc.stdout.on("data", (d) => {

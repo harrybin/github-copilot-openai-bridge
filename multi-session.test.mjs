@@ -1,7 +1,16 @@
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 const PORT = 18799, base = `http://127.0.0.1:${PORT}/v1`;
-const start = () => spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(PORT), NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+const API_KEY = "test-only-copilot-bridge-key-1234567890";
+const rawFetch = globalThis.fetch;
+globalThis.fetch = (url, options = {}) => rawFetch(url, {
+  ...options,
+  headers: { authorization: `Bearer ${API_KEY}`, ...(options.headers ?? {}) },
+});
+const start = () => spawn(process.execPath, ["server.mjs"], {
+  env: { ...process.env, PORT: String(PORT), NO_COLOR: "1", BRIDGE_API_KEY: API_KEY },
+  stdio: ["ignore", "pipe", "pipe"],
+});
 const p1 = start(); let logs = "";
 p1.stdout.on("data", (d) => (logs += d));
 await new Promise((r) => { const t = setInterval(() => { if (logs.includes("OpenAI-compatible")) { clearInterval(t); r(); } }, 100); });
