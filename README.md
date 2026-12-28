@@ -6,9 +6,15 @@ Using [Hermes Agent](https://github.com/NousResearch/hermes-agent)? Install the
 [`hermes-plugin-github-copilot`](https://github.com/paq85/hermes-plugin-github-copilot) plugin
 instead: one command, and it downloads, installs and runs a pinned release of this bridge for you.
 
-A small Node.js server that exposes your GitHub Copilot access through an
+A small Node.js server that exposes your GitHub Copilot access through
 OpenAI-compatible APIs for chat completions and image generation, built on the
 [Microsoft Copilot SDK for Node.js](https://github.com/microsoft/copilot-sdk) (`@microsoft/copilot-sdk`).
+
+**Image generation is supported:** send a text prompt to `POST /v1/images/generations`
+to generate a PNG using Copilot's native image tool. This requires an eligible signed-in
+Copilot account and consumes Copilot quota. See [Image generation](#image-generation)
+for the API and limitations.
+
 The SDK installs its platform runtime via npm. The bridge runs it as a child process over
 stdio by default to isolate native runtime crashes. To opt in to in-process hosting, set
 `COPILOT_SDK_DEFAULT_CONNECTION=inprocess`.
