@@ -36,7 +36,7 @@ test("missing bearer token is rejected", async () => {
 test("valid bearer token reaches the local session endpoint", async () => {
   const response = await fetch(`${base}/sessions`, { headers: { authorization: `Bearer ${KEY}` } });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).bridge_version, "3.1.0");
+  assert.equal((await response.json()).bridge_version, "3.1.1");
 });
 
 test("oversized request body is rejected before inference", async () => {

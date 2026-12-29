@@ -729,18 +729,15 @@ async function runImageSession(job, prompt, cancelled) {
         }
         await imageClient.forceStop();
       }
-      try {
-        if (workspace) await rm(workspace, { recursive: true, force: true });
-      } finally {
-        releaseImage(job);
-      }
+      if (workspace) await rm(workspace, { recursive: true, force: true });
+      releaseImage(job);
     });
     try {
       await withinImageCleanup(cleanup(), IMAGE_STOP_DEADLINE_MS);
     } catch (error) {
       if (activeImage === job) {
-        // Fail closed rather than overlap a possibly live runtime. A late successful
-        // cleanup still releases the reservation; a failed stop requires restart.
+        // Both runtime exit and workspace removal must be confirmed. A late successful
+        // cleanup releases the reservation; a rejected cleanup requires restart.
         job.unavailable = true;
         log(yellow("Image runtime cleanup could not be confirmed"));
       }
