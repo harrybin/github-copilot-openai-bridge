@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fs, { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
@@ -12,6 +13,8 @@ import { test, before, after } from "node:test";
 import { crc32, deflateSync } from "node:zlib";
 
 const KEY = "offline-image-test-only-key-with-32-characters";
+const SESSION_MARKER = "fixture-session-state";
+const PRIVATE_RM_ERROR = "private fixture filesystem error";
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 const pngBytes = Buffer.from(PNG, "base64");
 function chunk(type, data) {
@@ -51,10 +54,29 @@ const interlacedPng = pngWith([header(2, 2, 8, 0, 1), chunk("tEXt", Buffer.from(
   chunk("IDAT", split.subarray(0, 3)), chunk("IDAT", split.subarray(3))]);
 let child, base, logs = "";
 
-// Stub only the SDK boundary, not the bridge or HTTP server. The child never starts a real runtime.
+// Stub the SDK boundary, with targeted fault injection where needed. HTTP is real loopback traffic.
 if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   const { CopilotClient } = await import("@microsoft/copilot-sdk");
   const mode = process.env.BRIDGE_IMAGE_HANG;
+  const workspaceTest = mode === "rm-eio" || mode === "rm-late";
+  let cleanupWorkspace, cleanupRuntime, runtimeStopped = false;
+  if (workspaceTest) {
+    const realRm = fs.rm;
+    fs.rm = async (path, opts) => {
+      if (path === cleanupWorkspace) {
+        assert.ok(runtimeStopped, "workspace removal must follow runtime stop");
+        if (mode === "rm-eio") {
+          console.log("fixture injecting EIO after runtime stop");
+          throw Object.assign(new Error(`${PRIVATE_RM_ERROR}: ${path}`), { code: "EIO" });
+        }
+        const gate = waitForMessage("release workspace removal");
+        console.log("fixture workspace removal waiting");
+        await gate;
+      }
+      return realRm(path, opts);
+    };
+    syncBuiltinESMExports();
+  }
   if (mode === "catalog-no-image-response-close" || mode === "write") {
     const createServer = http.createServer;
     class FixtureResponse extends http.ServerResponse {
@@ -114,6 +136,7 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   CopilotClient.prototype.stop = async function () {};
   CopilotClient.prototype.forceStop = async function () {
     assert.notEqual(this, chatClient, "image recovery must not stop chat's SDK runtime");
+    if (this === cleanupRuntime) runtimeStopped = true;
     if (process.env.BRIDGE_IMAGE_HANG === "child-env") return realForceStop.call(this);
     const mode = modes.get(this);
     if (!mode) return;
@@ -167,6 +190,11 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     assert.equal(this.resolvedEnv.BRIDGE_API_KEY, undefined);
     assert.equal(this.resolvedEnv.FIXTURE_UNRELATED_SECRET, undefined);
     assert.ok(this.resolvedEnv.PATH ?? this.resolvedEnv.Path);
+    if (workspaceTest) {
+      cleanupWorkspace ??= opts.workingDirectory;
+      if (opts.workingDirectory === cleanupWorkspace) cleanupRuntime = this;
+      await writeFile(join(opts.workingDirectory, SESSION_MARKER), SESSION_MARKER);
+    }
     console.log("fixture created");
     if (hangCreate) {
       hangCreate = false;
@@ -398,6 +426,72 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       assert.equal((await post({ prompt: "Draw again" })).status, 200);
     });
   }
+
+  async function startWorkspaceFixture(t, mode, options) {
+    await stopFixture();
+    const directory = await mkdtemp(join(tmpdir(), "bridge-workspace-test-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await startFixture(mode, { ...options, env: { TMPDIR: directory, TMP: directory, TEMP: directory } });
+    assert.equal((await post({ prompt: "first auth check" })).status, 502);
+    assert.deepEqual(await readdir(directory), [], "signed-out runtime left a workspace");
+    return directory;
+  }
+
+  test("quarantines image generation when workspace removal fails after runtime stop", async (t) => {
+    const directory = await startWorkspaceFixture(t, "rm-eio", { concurrency: "2" });
+    const failed = await post({ prompt: "Draw a fox" });
+    assert.equal(failed.status, 502);
+    assert.equal((await failed.json()).error.message, "Copilot image generation failed");
+    await until(() => logs.includes("fixture injecting EIO after runtime stop"));
+    const entries = await readdir(directory);
+    assert.equal(entries.length, 1);
+    assert.equal(await readFile(join(directory, entries[0], SESSION_MARKER), "utf8"), SESSION_MARKER);
+    const unavailable = await post({ prompt: "Draw again" });
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).error.message, "Image runtime is unavailable");
+    assert.equal(count("fixture created"), 1);
+    await until(() => logs.includes("Image runtime cleanup could not be confirmed"));
+    assert.ok(!logs.includes(PRIVATE_RM_ERROR));
+    const chat = await fetch(`${base}/chat/completions`, { method: "POST",
+      headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "offline test" }] }) });
+    assert.equal(chat.status, 503, "the image must still reserve the only SDK session slot");
+    assert.match((await chat.json()).error.message, /too many active Copilot sessions/i);
+  });
+
+  test("recovers after late workspace removal and cleans up the next successful image", async (t) => {
+    const directory = await startWorkspaceFixture(t, "rm-late");
+    const pending = post({ prompt: "Draw a fox" });
+    pending.catch(() => {});
+    await until(() => logs.includes("fixture workspace removal waiting"));
+    const timedOut = await pending;
+    assert.equal(timedOut.status, 504);
+    await timedOut.text();
+    assert.equal((await post({ prompt: "Still cleaning up" })).status, 429);
+    await until(() => logs.includes("Image runtime cleanup could not be confirmed"), 15_000);
+    const unavailable = await post({ prompt: "Still unavailable" });
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).error.message, "Image runtime is unavailable");
+    assert.equal((await invalidChat()).status, 429, "detached cleanup must still reserve request capacity");
+    const entries = await readdir(directory);
+    assert.equal(entries.length, 1);
+    assert.equal(await readFile(join(directory, entries[0], SESSION_MARKER), "utf8"), SESSION_MARKER);
+    assert.equal(count("fixture created"), 1);
+
+    child.send("release workspace removal");
+    let recovered;
+    await until(async () => {
+      recovered = await post({ prompt: "Draw again" });
+      if (recovered.status !== 503) return true;
+      await recovered.text();
+      return false;
+    });
+    assert.equal(recovered.status, 200);
+    assert.equal((await recovered.json()).data[0].b64_json, PNG);
+    assert.deepEqual(await readdir(directory), [], "both workspaces must be deleted");
+    assert.equal(count("fixture created"), 2);
+    assert.equal((await invalidChat()).status, 400);
+  });
 
   test("quarantines an unconfirmed stop at the cleanup deadline and recovers after late confirmation", async () => {
     await stopFixture();

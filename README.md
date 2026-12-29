@@ -103,16 +103,25 @@ or other variables. The only forwarded `XDG_*` variables are `XDG_CONFIG_HOME`,
 
 Image requests always use a dedicated SDK child runtime, even when chat runs
 in-process. If session cleanup stalls, the bridge stops that runtime without
-restarting chat. Both slots remain reserved until cleanup is confirmed. If it
-cannot be confirmed by the cleanup deadline, new image requests return `503`
-until cleanup completes or the bridge is restarted. During graceful shutdown,
-the bridge stops accepting requests and gives an active image runtime its full
-11-second cleanup window. A second interrupt forces an immediate exit.
-`504` indicates a timeout. `502` means Copilot failed or did not return a valid
-image (including if it declined to generate one). The bridge distinguishes an SDK
-runtime that reports it is signed out from other upstream failures without returning
-raw provider errors in HTTP responses or logging caught image errors. **SDK logging
-limitation:** the pinned SDK (2.0.15) writes spawned runtime stderr directly to the
+restarting chat. The request capacity and SDK session slot stay reserved until
+both runtime exit and removal of the temporary workspace are confirmed. If either
+step fails or cleanup is still pending at the deadline, new image requests return
+`503`. Late successful cleanup frees both slots. If cleanup fails, the bridge logs
+a generic warning and requires a restart to resume image generation; it does not
+retry the failed cleanup. Restarting does not remove any leftover
+`copilot-bridge-image-*` workspace in the bridge's OS temporary directory.
+Treat any leftover session data as sensitive and remove it only after confirming
+its runtime has exited. During graceful shutdown, the bridge stops accepting
+requests and gives an active image runtime its full 11-second cleanup window.
+A second interrupt forces an immediate exit.
+`504` indicates an image request timed out, potentially while waiting for cleanup.
+`502` indicates generation or cleanup failed, or Copilot did not return a valid image
+(including if it declined to generate one).
+The bridge distinguishes a signed-out SDK runtime from other upstream failures
+without exposing raw provider errors in HTTP responses or logging caught image
+errors.
+
+**SDK logging limitation:** the pinned SDK (2.0.15) writes spawned runtime stderr directly to the
 bridge process's stderr, which can include raw provider diagnostics. Its public
 spawned-stdio options expose no stderr stream or sink, and its log level does not
 filter this forwarding. Treat bridge stderr as sensitive.
