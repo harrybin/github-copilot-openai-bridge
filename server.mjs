@@ -729,7 +729,15 @@ async function runImageSession(job, prompt, cancelled) {
         }
         await imageClient.forceStop();
       }
-      if (workspace) await rm(workspace, { recursive: true, force: true });
+      if (workspace) {
+        try {
+          await rm(workspace, { recursive: true, force: true });
+        } catch (error) {
+          // Runtime stop was confirmed above. Keep the reservation, but no work remains.
+          job.workspaceRemovalFailed = true;
+          throw error;
+        }
+      }
       releaseImage(job);
     });
     try {
@@ -1371,7 +1379,8 @@ server.listen(PORT, "127.0.0.1", function () {
 });
 if (IDLE_EXIT_MS > 0) {
   setInterval(() => {
-    if (inFlight.size === 0 && !activeImage && !entries.some((e) => e.busy) && Date.now() - lastRequest > IDLE_EXIT_MS) {
+    const imageIdle = !activeImage || activeImage.workspaceRemovalFailed;
+    if (inFlight.size === 0 && imageIdle && !entries.some((e) => e.busy) && Date.now() - lastRequest > IDLE_EXIT_MS) {
       log(yellow(`idle for ${Math.round(IDLE_EXIT_MS / 60000)} min, exiting`));
       shutdown("idle");
     }

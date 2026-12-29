@@ -58,6 +58,24 @@ let child, base, logs = "";
 if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   const { CopilotClient } = await import("@microsoft/copilot-sdk");
   const mode = process.env.BRIDGE_IMAGE_HANG;
+  const idleMs = Number(process.env.IDLE_EXIT_MS);
+  if (idleMs > 0) {
+    // Trigger the production idle callback on demand without changing other timers.
+    const setInterval = globalThis.setInterval;
+    globalThis.setInterval = (callback, ms, ...args) => {
+      if (ms !== 30_000) return setInterval(callback, ms, ...args);
+      globalThis.setInterval = setInterval;
+      process.on("message", (msg) => {
+        if (msg !== "check idle") return;
+        const now = Date.now;
+        Date.now = () => now() + idleMs + 1;
+        try { callback(...args); }
+        finally { Date.now = now; }
+        console.log("fixture checked idle");
+      });
+      return { unref() {} };
+    };
+  }
   const workspaceTest = mode === "rm-eio" || mode === "rm-late";
   let cleanupWorkspace, cleanupRuntime, runtimeStopped = false;
   if (workspaceTest) {
@@ -258,7 +276,7 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     child = spawn(process.execPath, ["--import", new URL(import.meta.url).href, "server.mjs"], {
       env: { ...inherited, BRIDGE_IMAGE_FIXTURE: "1", PORT: "0", BRIDGE_API_KEY: KEY,
         NO_COLOR: "1", FIXTURE_UNRELATED_SECRET: "not-a-real-secret", TURN_TIMEOUT_MS: turnTimeout, MAX_SESSIONS: "1", MAX_CONCURRENT_REQUESTS: concurrency,
-        BRIDGE_IMAGE_HANG: hang ?? "", RESPONSE_WRITE_TIMEOUT_MS: writeTimeout, ...env },
+        BRIDGE_IMAGE_HANG: hang ?? "", RESPONSE_WRITE_TIMEOUT_MS: writeTimeout, IDLE_EXIT_MS: "0", ...env },
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     createInterface({ input: child.stdout }).on("line", (line) => { logs += `${line}\n`; });
@@ -427,18 +445,26 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     });
   }
 
-  async function startWorkspaceFixture(t, mode, options) {
+  const idleEnv = { IDLE_EXIT_MS: "1000" };
+  const idleExit = /idle for .* min, exiting/;
+  async function checkIdle() {
+    const checks = count("fixture checked idle");
+    child.send("check idle");
+    await until(() => count("fixture checked idle") === checks + 1, 5000, "idle check did not run");
+  }
+
+  async function startWorkspaceFixture(t, mode, { env, ...options } = {}) {
     await stopFixture();
     const directory = await mkdtemp(join(tmpdir(), "bridge-workspace-test-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
-    await startFixture(mode, { ...options, env: { TMPDIR: directory, TMP: directory, TEMP: directory } });
+    await startFixture(mode, { ...options, env: { ...env, TMPDIR: directory, TMP: directory, TEMP: directory } });
     assert.equal((await post({ prompt: "first auth check" })).status, 502);
     assert.deepEqual(await readdir(directory), [], "signed-out runtime left a workspace");
     return directory;
   }
 
-  test("quarantines image generation when workspace removal fails after runtime stop", async (t) => {
-    const directory = await startWorkspaceFixture(t, "rm-eio", { concurrency: "2" });
+  test("quarantines image generation after workspace removal fails but allows idle exit", async (t) => {
+    const directory = await startWorkspaceFixture(t, "rm-eio", { concurrency: "2", env: idleEnv });
     const failed = await post({ prompt: "Draw a fox" });
     assert.equal(failed.status, 502);
     assert.equal((await failed.json()).error.message, "Copilot image generation failed");
@@ -457,10 +483,18 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "offline test" }] }) });
     assert.equal(chat.status, 503, "the image must still reserve the only SDK session slot");
     assert.match((await chat.json()).error.message, /too many active Copilot sessions/i);
+
+    const exited = once(child, "close", { signal: AbortSignal.timeout(5000) });
+    exited.catch(() => {});
+    await checkIdle();
+    assert.match(logs, idleExit, "terminal workspace removal failure must not block idle exit");
+    assert.deepEqual(await exited, [0, null]);
+    child = undefined;
+    assert.equal(await readFile(join(directory, entries[0], SESSION_MARKER), "utf8"), SESSION_MARKER);
   });
 
   test("recovers after late workspace removal and cleans up the next successful image", async (t) => {
-    const directory = await startWorkspaceFixture(t, "rm-late");
+    const directory = await startWorkspaceFixture(t, "rm-late", { env: idleEnv });
     const pending = post({ prompt: "Draw a fox" });
     pending.catch(() => {});
     await until(() => logs.includes("fixture workspace removal waiting"));
@@ -473,6 +507,8 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     assert.equal(unavailable.status, 503);
     assert.equal((await unavailable.json()).error.message, "Image runtime is unavailable");
     assert.equal((await invalidChat()).status, 429, "detached cleanup must still reserve request capacity");
+    await checkIdle();
+    assert.doesNotMatch(logs, idleExit, "pending workspace removal must block idle exit");
     const entries = await readdir(directory);
     assert.equal(entries.length, 1);
     assert.equal(await readFile(join(directory, entries[0], SESSION_MARKER), "utf8"), SESSION_MARKER);
@@ -495,7 +531,7 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
 
   test("quarantines an unconfirmed stop at the cleanup deadline and recovers after late confirmation", async () => {
     await stopFixture();
-    await startFixture();
+    await startFixture(undefined, { env: idleEnv });
     assert.equal((await post({ prompt: "first auth check" })).status, 502);
     assert.equal((await post({ prompt: "fixture-stuck-abort" })).status, 504);
     await until(() => logs.includes("Image runtime cleanup could not be confirmed"), 15_000);
@@ -504,6 +540,8 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     assert.equal((await unavailable.json()).error.message, "Image runtime is unavailable");
     let reply;
     assert.equal((await invalidChat()).status, 429);
+    await checkIdle();
+    assert.doesNotMatch(logs, idleExit, "unconfirmed child stop must block idle exit");
     child.send("confirm runtime exited");
     await until(async () => (reply = await post({ prompt: "Draw again" })).status === 200);
     assert.equal((await reply.json()).data[0].b64_json, PNG);

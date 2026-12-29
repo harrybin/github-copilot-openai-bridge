@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { test, before, after } from "node:test";
 
+const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 const KEY = "security-test-key-with-at-least-32-chars";
 let child, base;
 
@@ -36,7 +38,7 @@ test("missing bearer token is rejected", async () => {
 test("valid bearer token reaches the local session endpoint", async () => {
   const response = await fetch(`${base}/sessions`, { headers: { authorization: `Bearer ${KEY}` } });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).bridge_version, "3.1.1");
+  assert.equal((await response.json()).bridge_version, version);
 });
 
 test("oversized request body is rejected before inference", async () => {

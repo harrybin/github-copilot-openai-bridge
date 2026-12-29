@@ -108,8 +108,10 @@ both runtime exit and removal of the temporary workspace are confirmed. If eithe
 step fails or cleanup is still pending at the deadline, new image requests return
 `503`. Late successful cleanup frees both slots. If cleanup fails, the bridge logs
 a generic warning and requires a restart to resume image generation; it does not
-retry the failed cleanup. Restarting does not remove any leftover
-`copilot-bridge-image-*` workspace in the bridge's OS temporary directory.
+retry the failed cleanup. If the image runtime has stopped and workspace removal
+has failed, `IDLE_EXIT_MS` can still shut down the idle bridge. Pending cleanup
+or an unconfirmed runtime stop prevents idle shutdown. Restarting does not remove
+any leftover `copilot-bridge-image-*` workspace in the bridge's OS temporary directory.
 Treat any leftover session data as sensitive and remove it only after confirming
 its runtime has exited. During graceful shutdown, the bridge stops accepting
 requests and gives an active image runtime its full 11-second cleanup window.
