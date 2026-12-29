@@ -590,7 +590,7 @@ async function withinImageCleanup(work, ms) {
 }
 
 function releaseImage(job) {
-  if (activeImage === job && job.responseDone && job.runtimeClean) activeImage = undefined;
+  if (activeImage === job && job.responseDone && job.cleanupConfirmed) activeImage = undefined;
 }
 
 function imagePayload(result) {
@@ -685,19 +685,25 @@ async function runImageSession(job, prompt, cancelled) {
         }
         await imageClient.forceStop();
       }
-      try {
-        if (workspace) await rm(workspace, { recursive: true, force: true });
-      } finally {
-        job.runtimeClean = true;
-        releaseImage(job);
+      if (workspace) {
+        try {
+          await rm(workspace, { recursive: true, force: true });
+        } catch (error) {
+          // No child can still be running here. Keep the image slot quarantined, but
+          // this terminal failure need not keep an otherwise idle bridge alive.
+          job.workspaceRemovalFailed = true;
+          throw error;
+        }
       }
+      job.cleanupConfirmed = true;
+      releaseImage(job);
     });
     try {
       await withinImageCleanup(cleanup(), IMAGE_STOP_DEADLINE_MS);
     } catch (error) {
-      if (!job.runtimeClean) {
-        // Fail closed rather than overlap a possibly live runtime. A late successful
-        // cleanup still releases the reservation; a failed stop requires restart.
+      if (!job.cleanupConfirmed) {
+        // Both runtime stop and workspace removal must succeed. Pending cleanup can
+        // still finish after the deadline; a rejected cleanup requires restart.
         job.unavailable = true;
         log(yellow("Image runtime cleanup could not be confirmed"));
       }
@@ -743,8 +749,8 @@ async function generateImage(req, res) {
   const controller = new AbortController();
   const { signal } = controller;
   const cancelled = new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
-  // A single independent slot covers the inbound body, SDK lifetime, and outbound flush.
-  const job = activeImage = { controller, runtimeClean: true, responseDone: false };
+  // A single independent slot covers the inbound body, SDK/temporary workspace cleanup, and outbound flush.
+  const job = activeImage = { controller, cleanupConfirmed: true, responseDone: false };
   let timer = setTimeout(() => controller.abort("body_timeout"), IMAGE_BODY_TIMEOUT_MS);
   let writeTimer;
   const onResponseDone = () => {
@@ -784,7 +790,7 @@ async function generateImage(req, res) {
     if (res.destroyed || req.socket.destroyed) return;
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort("timeout"), IMAGE_TIMEOUT_MS);
-    job.runtimeClean = false;
+    job.cleanupConfirmed = false;
     const work = job.work = runImageSession(job, prompt, cancelled);
     const output = await Promise.race([work, cancelled]);
     if (res.destroyed || req.socket.destroyed) return;
@@ -1213,11 +1219,22 @@ async function chat(req, res) {
 }
 
 let lastRequest = Date.now(), inFlight = 0;
+const responsesBySocket = new WeakMap();
 const server = http.createServer(async (req, res) => {
   lastRequest = Date.now();
   inFlight++;
+  const pending = responsesBySocket.get(req.socket);
+  const onResponseDone = () => {
+    if (!pending.delete(onResponseDone)) return;
+    res.off("finish", onResponseDone);
+    res.off("close", onResponseDone);
+    inFlight--;
+    lastRequest = Date.now();
+  };
+  pending.add(onResponseDone);
+  res.once("finish", onResponseDone);
+  res.once("close", onResponseDone);
   requestMeta.set(res, { started: Date.now(), isChat: false, model: null, sessionKey: "" });
-  res.on("close", () => { inFlight--; lastRequest = Date.now(); });
   try {
     const path = new URL(req.url, "http://x").pathname.replace(/\/+$/, "");
     const meta = requestMeta.get(res);
@@ -1262,6 +1279,12 @@ const server = http.createServer(async (req, res) => {
     else res.end();
   }
 });
+// Older Node versions can omit response "close" for a queued HTTP/1.1 response.
+server.on("connection", (socket) => {
+  const pending = new Set();
+  responsesBySocket.set(socket, pending);
+  socket.once("close", () => { for (const complete of pending) complete(); });
+});
 server.on("error", (e) => {
   // Another bridge instance (e.g. started by a parallel Hermes process) already owns the port.
   if (e.code === "EADDRINUSE") { console.error(`port ${PORT} already in use; another bridge is serving it`); process.exit(3); }
@@ -1281,7 +1304,8 @@ server.listen(PORT, "127.0.0.1", function () {
 });
 if (IDLE_EXIT_MS > 0) {
   setInterval(() => {
-    if (inFlight === 0 && !activeImage && !entries.some((e) => e.busy) && Date.now() - lastRequest > IDLE_EXIT_MS) {
+    const imageIdle = !activeImage || (activeImage.responseDone && activeImage.workspaceRemovalFailed);
+    if (inFlight === 0 && imageIdle && !entries.some((e) => e.busy) && Date.now() - lastRequest > IDLE_EXIT_MS) {
       log(yellow(`idle for ${Math.round(IDLE_EXIT_MS / 60000)} min, exiting`));
       shutdown("idle");
     }

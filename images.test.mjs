@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
@@ -64,6 +66,24 @@ let child, base, fixtureTmp, logs = "";
 if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
   const { CopilotClient } = await import("@microsoft/copilot-sdk");
   const mode = process.env.BRIDGE_IMAGE_HANG;
+  const idleMs = Number(process.env.IDLE_EXIT_MS);
+  if (idleMs > 0) {
+    // Run the real idle check on demand with elapsed idle time; leave other timers alone.
+    const setInterval = globalThis.setInterval;
+    globalThis.setInterval = (callback, ms, ...args) => {
+      if (ms !== 30_000) return setInterval(callback, ms, ...args);
+      globalThis.setInterval = setInterval;
+      process.on("message", (msg) => {
+        if (msg !== "check idle") return;
+        const now = Date.now;
+        Date.now = () => now() + idleMs + 1;
+        try { callback(...args); }
+        finally { Date.now = now; }
+        console.log("fixture checked idle");
+      });
+      return { unref() {} };
+    };
+  }
   if (mode === "catalog-no-image-response-close" || mode === "write") {
     const createServer = http.createServer;
     class FixtureResponse extends http.ServerResponse {
@@ -108,6 +128,19 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       if (msg === expected) return;
     }
   }
+  let cleanupWorkspace, cleanupRuntimeStopped = false;
+  if (mode === "rm-eio" || mode === "rm-pending") {
+    const realRm = fs.promises.rm;
+    fs.promises.rm = async (path, options) => {
+      if (path === cleanupWorkspace) {
+        console.log(cleanupRuntimeStopped ? "fixture removing stopped workspace" : "fixture removal before stop");
+        if (mode === "rm-eio") throw Object.assign(new Error("private fixture rm error"), { code: "EIO" });
+        await waitForMessage("release rm");
+      }
+      return realRm(path, options);
+    };
+    syncBuiltinESMExports();
+  }
   const realStart = CopilotClient.prototype.start;
   const realForceStop = CopilotClient.prototype.forceStop;
   CopilotClient.prototype.start = async function () {
@@ -128,6 +161,7 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     if (!mode) return;
     console.log(`fixture stopping ${mode}`);
     await waitForMessage("confirm runtime exited");
+    if (mode === "rm-eio" || mode === "rm-pending") cleanupRuntimeStopped = true;
     console.log(`fixture stopped ${mode}`);
   };
   let firstAuthCheck = true, hangCreate = process.env.BRIDGE_IMAGE_HANG === "create";
@@ -168,6 +202,10 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     assert.equal(opts.extensions.enabled, false);
     assert.equal(opts.skills.enabled, false);
     await writeFile(join(opts.configDirectory, "fixture-state"), "session state");
+    if (!cleanupWorkspace && (mode === "rm-eio" || mode === "rm-pending")) {
+      cleanupWorkspace = opts.configDirectory;
+      modes.set(this, mode);
+    }
     // The one-shot image runtime must not inherit bridge or unrelated secrets.
     assert.equal(this.resolvedEnv.BRIDGE_API_KEY, undefined);
     assert.equal(this.resolvedEnv.FIXTURE_UNRELATED_SECRET, undefined);
@@ -429,10 +467,12 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
 
   test("quarantines an unconfirmed stop at the cleanup deadline and recovers after late confirmation", async () => {
     await stopFixture();
-    await startFixture();
+    await startFixture(undefined, { env: idleEnv });
     assert.equal((await post({ prompt: "first auth check" })).status, 502);
     assert.equal((await post({ prompt: "fixture-stuck-abort" })).status, 504);
     await until(() => logs.includes("Image runtime cleanup could not be confirmed"), 15_000);
+    await checkIdle();
+    assert.doesNotMatch(logs, /idle for .* min, exiting/);
     const unavailable = await post({ prompt: "probe cleanup" });
     assert.equal(unavailable.status, 503);
     assert.equal((await unavailable.json()).error.message, "Image runtime is unavailable");
@@ -443,12 +483,88 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     assert.equal((await reply.json()).data[0].b64_json, PNG);
   });
 
-  test("closing a pipelined connection aborts the image generation queued on it", async (t) => {
+  const idleEnv = { IDLE_EXIT_MS: "1000" };
+  async function checkIdle() {
+    const checks = count("fixture checked idle");
+    child.send("check idle");
+    await until(() => count("fixture checked idle") === checks + 1, 10_000, "idle check did not run");
+  }
+
+  async function beginWorkspaceCleanup(mode) {
     await stopFixture();
-    await startFixture("catalog-no-image-response-close", { turnTimeout: "60000" });
+    await startFixture(mode, { turnTimeout: "30000", env: idleEnv });
+    assert.equal((await post({ prompt: "first auth check" })).status, 502);
+    assert.deepEqual(await readdir(fixtureTmp), []);
+    const pending = post({ prompt: "Draw a fox" });
+    pending.catch(() => {});
+    await until(() => logs.includes(`fixture stopping ${mode}`));
+    const dirs = await readdir(fixtureTmp);
+    assert.equal(dirs.length, 1);
+    const workspace = join(fixtureTmp, dirs[0]);
+    assert.equal(await readFile(join(workspace, "fixture-state"), "utf8"), "session state");
+    assert.equal((await post({ prompt: "still busy" })).status, 429);
+    child.send("confirm runtime exited");
+    await until(() => logs.includes("fixture removing stopped workspace"));
+    assert.ok(!logs.includes("fixture removal before stop"));
+    return { pending, workspace };
+  }
+
+  test("keeps a failed workspace deletion quarantined until the idle bridge exits", async (t) => {
+    const { pending, workspace } = await beginWorkspaceCleanup("rm-eio");
+    t.after(() => rm(workspace, { recursive: true, force: true }));
+    const failed = await pending;
+    assert.equal(failed.status, 502);
+    assert.equal((await failed.json()).error.message, "Copilot image generation failed");
+    assert.equal(await readFile(join(workspace, "fixture-state"), "utf8"), "session state");
+    const unavailable = await post({ prompt: "must not start another image runtime" });
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).error.message, "Image runtime is unavailable");
+    assert.equal(count("fixture created"), 1);
+    await until(() => logs.includes("Image runtime cleanup could not be confirmed"));
+    assert.ok(!logs.includes("private fixture rm error"));
+    assert.ok(!logs.includes(workspace));
+    const chat = await fetch(`${base}/chat/completions`, { method: "POST",
+      headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "still available" }] }) });
+    assert.equal(chat.status, 200);
+    assert.equal((await chat.json()).choices[0].message.content, "fixture answer");
+    assert.equal((await post({ prompt: "still quarantined before idle exit" })).status, 503);
+    assert.equal(count("fixture created"), 1);
+
+    const exited = once(child, "close");
+    await checkIdle();
+    assert.match(logs, /idle for .* min, exiting/, "terminal cleanup failure must not block idle exit");
+    assert.deepEqual(await exited, [0, null]);
+    child = undefined;
+    await startFixture();
+    assert.equal((await post({ prompt: "first auth check after restart" })).status, 502);
+    const recovered = await post({ prompt: "Draw again" });
+    assert.equal(recovered.status, 200);
+    assert.equal((await recovered.json()).data[0].b64_json, PNG);
+    assert.equal(await readFile(join(workspace, "fixture-state"), "utf8"), "session state");
+  });
+
+  test("quarantines a pending workspace deletion at the deadline and recovers after late deletion", async () => {
+    const { pending, workspace } = await beginWorkspaceCleanup("rm-pending");
+    assert.equal((await post({ prompt: "still deleting" })).status, 429);
+    assert.equal((await pending).status, 502);
+    await checkIdle();
+    assert.doesNotMatch(logs, /idle for .* min, exiting/);
+    assert.equal((await post({ prompt: "not yet deleted" })).status, 503);
+    assert.equal(await readFile(join(workspace, "fixture-state"), "utf8"), "session state");
+    child.send("release rm");
+    let reply;
+    await until(async () => (reply = await post({ prompt: "Draw again" })).status === 200);
+    assert.equal((await reply.json()).data[0].b64_json, PNG);
+    assert.deepEqual(await readdir(fixtureTmp), []);
+  });
+
+  test("closing a pipelined connection cancels the queued image and permits idle exit", async (t) => {
+    await stopFixture();
+    await startFixture("catalog-no-image-response-close", { turnTimeout: "60000", env: idleEnv });
     const url = new URL(base);
     const socket = connect({ host: url.hostname, port: Number(url.port) });
-    t.after(() => { socket.destroy(); child?.send("release catalog"); });
+    t.after(() => socket.destroy());
     await once(socket, "connect");
     assert.equal((await post({ prompt: "Draw a fox" })).status, 502); // fixture starts signed out
     const head = `Host: ${url.host}\r\nAuthorization: Bearer ${KEY}\r\n`;
@@ -460,6 +576,15 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
     socket.destroy();
     await until(() => logs.includes("fixture aborted") && logs.includes("fixture disconnected"), 3000,
       "socket close did not abort and disconnect the queued image session");
+    await until(async () => (await readdir(fixtureTmp)).length === 0, 3000,
+      "cancelled image workspace was not removed");
+    child.send("release catalog");
+
+    const exited = once(child, "close");
+    await checkIdle();
+    assert.match(logs, /idle for .* min, exiting/, "disconnected pipelined responses must not block idle exit");
+    assert.deepEqual(await exited, [0, null]);
+    child = undefined;
   });
 
   test("regular JSON chat and SSE continuation still finish normally", async () => {
@@ -519,7 +644,8 @@ if (process.env.BRIDGE_IMAGE_FIXTURE === "1") {
       }));
       process.exit(1); // No runtime handshake or provider access.
     `);
-    await startFixture("child-env", { env: {
+    // This fixture launches a real Node child to report its environment; it isn't a timeout test.
+    await startFixture("child-env", { turnTimeout: "30000", env: {
       COPILOT_CLI_PATH: cli, XDG_CONFIG_HOME: "fixture-config", XDG_CACHE_HOME: "fixture-cache",
       XDG_DATA_HOME: "fixture-data", XDG_ACTIVATION_TOKEN: "synthetic-activation-marker",
       XDG_FIXTURE_UNKNOWN: "synthetic-unknown-marker", GH_TOKEN: "synthetic-gh-fixture",

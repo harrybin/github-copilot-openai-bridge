@@ -94,14 +94,31 @@ sign-in (including relevant path, proxy, and certificate settings); it never
 receives `BRIDGE_API_KEY`. If using `gh` sign-in, `gh` must be on the bridge
 process's `PATH` and signed in as the same user.
 
-Only one image request may be active at a time (`429` when busy), including body
-upload (15-second deadline), SDK work, and response flush (30-second deadline).
-The generation deadline is `TURN_TIMEOUT_MS`, capped at 10 minutes (`504`). A
-client disconnect, shutdown, or deadline requests cancellation; Copilot may
-already have charged quota. The bridge stops the owned child without restarting
-chat. If cleanup is not confirmed within 11 seconds, new image requests get
-`503` until cleanup completes or the bridge is restarted. `502` means the runtime
-was signed out, generation failed, or Copilot returned no valid image.
+Only one image request may be active at a time (`429` when busy). Body upload
+has a 15-second deadline. After the body is validated, `TURN_TIMEOUT_MS` (capped
+at 10 minutes) covers workspace setup, SDK startup, sign-in check, session
+creation, generation, and any cleanup still awaited before replying. If that
+timer expires, the bridge returns `504` even if cleanup is still running. Response
+flush has a separate 30-second deadline. A client disconnect, shutdown, or
+request deadline requests cancellation; Copilot may already have charged quota.
+
+Cleanup is complete only after the bridge stops the owned child and removes the
+temporary session directory, if created. Chat uses a separate runtime and is
+not restarted by image cleanup. If either cleanup step fails or is still pending
+at the 11-second cleanup deadline, new image requests get `503`. Pending cleanup
+that later succeeds restores image service once the original response has finished
+or closed. `502` can indicate a signed-out runtime, a generation or cleanup
+failure, or no valid image.
+
+A terminal cleanup failure is not retried, and the image endpoint stays
+unavailable until the bridge process exits. If child exit was confirmed and only
+directory removal failed, the bridge can still shut down under `IDLE_EXIT_MS`
+once idle. Pending cleanup or an unconfirmed child stop prevents idle shutdown.
+A new process starts with a fresh image slot and no previous chat sessions; it
+does not retry the failed request or remove leftover `copilot-bridge-image-*`
+directories. If child exit was not confirmed, verify the old child has stopped
+before restarting. Remove any leftover workspace from the system temp directory
+only after confirming the associated child has exited.
 
 **SDK logging limitation:** SDK 2.0.15 forwards runtime stderr directly to bridge
 stderr, which may contain raw provider diagnostics. Its public spawned-stdio
