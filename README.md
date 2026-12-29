@@ -128,6 +128,12 @@ bridge process's stderr, which can include raw provider diagnostics. Its public
 spawned-stdio options expose no stderr stream or sink, and its log level does not
 filter this forwarding. Treat bridge stderr as sensitive.
 
+**Runtime log files:** for spawned `coding-agent` runtimes, the SDK enables process-file logging
+(`COPILOT_RUNTIME_PROCESS_FILE_LOGGING=1`) and overrides an inherited `0`. This applies to the default
+spawned chat runtime and to the dedicated image runtime. Image workspace cleanup and `saveToDisk: false`
+do not disable this setting or guarantee removal of runtime logs. Their location, contents and retention
+have not been verified; operators should treat any runtime logs as sensitive.
+
 Check credentials in the **bridge process's** launch
 environment: if using `gh` sign-in, `gh` must be on that process's `PATH` and signed
 in as the same user. A successful authenticated `/v1/sessions` request only verifies
@@ -475,6 +481,9 @@ The server logs one line per request and one per response (colored on a TTY;
 
 It shows whether a session was continued or new, tools offered, tokens in/out,
 cache hits, cost, context fill and running session totals.
+
+The Copilot runtime may write separate log files; see **Runtime log files** under
+[Image generation](#image-generation).
 
 ## Tests
 
